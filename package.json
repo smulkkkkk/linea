@@ -6,5 +6,8 @@
   "license": "UNLICENSED",
   "scripts": {
     "start": "node server.js"
+  },
+  "optionalDependencies": {
+    "@anthropic-ai/sdk": "^1.20.0"
   }
 }

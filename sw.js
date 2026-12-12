@@ -1,10 +1,10 @@
-const SHELL = "linea-shell-v3";
+const SHELL = "linea-shell-v4";
 const TILES = "linea-tiles";
 const RUNTIME = "linea-runtime-v1";
 const SHELL_FILES = [
   "./", "./index.html", "./css/style.css", "./icon.svg", "./manifest.webmanifest",
   "./js/app.js", "./js/api.js", "./js/geo.js", "./js/map-style.js", "./js/store.js",
-  "./js/voice.js", "./js/icons.js", "./js/offline.js", "./js/fx.js",
+  "./js/voice.js", "./js/icons.js", "./js/offline.js", "./js/fx.js", "./js/buddy.js",
 ];
 
 self.addEventListener("install", (e) => {

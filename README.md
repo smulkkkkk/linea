@@ -27,6 +27,11 @@ Mapas e navegação 3D em tempo real, com visual Y2K molhado: vidro líquido, go
 - **Histórico de viagens** com mini-mapa de cada trajeto.
 - **Avisos da comunidade**: buraco, blitz, alagamento, acidente, obra e perigo.
 
+**Gotinha, a mascote**
+- Um bichinho de gosma no canto da tela, que pisca, segue o cursor e muda de humor.
+- Responde dúvidas sobre o app e executa comandos: “rota para Paulista”, “cafés por perto”, “tema noite”, “paleta aqua”, “onde estou”, “quanto tempo demora”.
+- Modo IA opcional para perguntas livres (veja abaixo).
+
 **Offline**
 - **Baixar a área visível** do mapa para usar sem sinal.
 - A rota em andamento fica salva e pode ser **retomada** se a página fechar.
@@ -41,6 +46,15 @@ npm start
 Depois abra <http://localhost:5280>.
 
 Viagem ao vivo e avisos usam o servidor do próprio projeto (`server.js`). Por isso, só funcionam rodando com `npm start`, não em hospedagem estática.
+
+### IA da Gotinha (opcional)
+
+Sem configurar nada, a Gotinha responde sobre o app e executa comandos. Para ela responder perguntas livres com o Claude, instale as dependências e faça login (ou defina `ANTHROPIC_API_KEY`) antes do `npm start`:
+
+```bash
+npm install
+ant auth login
+```
 
 ## Tecnologias
 

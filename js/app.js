@@ -13,6 +13,7 @@ import { voice } from "./voice.js";
 import { icon, hydrateIcons } from "./icons.js";
 import { registerSW, downloadRegion, offlineStats, clearOffline } from "./offline.js";
 import { initRipples, splash, moveBlob } from "./fx.js";
+import { initBuddy } from "./buddy.js";
 
 const $ = (id) => document.getElementById(id);
 const empty = () => ({ type: "FeatureCollection", features: [] });
@@ -1854,6 +1855,66 @@ document.addEventListener("keydown", (e) => {
 window.addEventListener("resize", () => {
   if (state.panel) setRailActive(state.panel);
   else if (state.view === "search") setRailActive("search");
+});
+
+initBuddy({
+  categories: CATEGORIES,
+  saved: (slot) => store.saved(slot),
+  me: () => state.me,
+  center: () => [map.getCenter().lng, map.getCenter().lat],
+  reverse: (c) => reverse(c),
+  weather: (c) => weather(c),
+  nextSun: () => {
+    const c = themeCenter();
+    return nextSunChange(new Date(), c[1], c[0]);
+  },
+  async searchFirst(text) {
+    const list = await searchPlaces(text, themeCenter());
+    return list[0] || null;
+  },
+  openPlace: (it) => {
+    store.pushRecent(it);
+    openPlace(it);
+  },
+  routeTo(it) {
+    if (state.navigating) stopNav(false);
+    store.pushRecent(it);
+    state.dest = it;
+    state.origin = null;
+    state.stops = [];
+    openDirections();
+  },
+  runCategory(cat) {
+    const chip = $("chips").children[CATEGORIES.indexOf(cat)];
+    runCategory(cat, chip);
+  },
+  setTheme,
+  setPalette(p) {
+    settings.palette = p;
+    saveSettings();
+    restyle();
+    if (state.panel === "style") renderStyle();
+  },
+  setMarker(m) {
+    settings.marker = m;
+    saveSettings();
+    refreshMarkers();
+    if (state.panel === "style") renderStyle();
+  },
+  toggleSat: () => setSatellite(!settings.satellite),
+  setPitch(on) {
+    if (state.pitched !== on) $("pitchBtn").click();
+  },
+  openSide,
+  routeInfo() {
+    if (!state.dest || !Object.keys(state.routes).length) return null;
+    const modes = {};
+    for (const [k, list] of Object.entries(state.routes)) {
+      if (list && list[0]) modes[k] = { time: fmtDuration(list[0].duration), dist: fmtDistance(list[0].distance) };
+    }
+    return Object.keys(modes).length ? { dest: state.dest.main, modes } : null;
+  },
+  locate: () => $("locateBtn").click(),
 });
 
 startGPS();

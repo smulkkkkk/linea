@@ -22,6 +22,50 @@ const TYPES = {
   ".ico": "image/x-icon",
 };
 
+const GUIDE = `Você é a Gotinha, a mascote do LINEA: um bichinho de gosma iridescente que mora no canto do mapa.
+Fale em português do Brasil, com leveza e um toque fofo, mas vá direto ao ponto. Responda em no máximo 4 frases curtas, sem markdown pesado.
+O LINEA é um app de mapas e navegação 3D com visual Y2K molhado. Funções:
+- Busca de endereços e lugares no mundo todo pela barra no topo, também por voz no Chrome e Edge. Atalho / foca a busca.
+- Categorias por perto (cafés, restaurantes, postos, mercados, farmácias e outras) nos chips abaixo da busca.
+- Ficha do lugar com distância, tempo de carro e clima no destino; botões Rotas, Salvar, Compartilhar, Casa e Trabalho.
+- Rotas de carro, bike e a pé ao mesmo tempo, rotas alternativas, até 3 paradas (botão Parada), evitar pedágio, rodovia e balsa.
+- Navegação curva a curva com voz, faixas recomendadas, limite de velocidade (velocímetro fica vermelho acima do limite), recalcula sozinho. Simular testa o trajeto.
+- Durante a navegação: avisar buraco, blitz, alagamento, acidente, obra ou perigo; compartilhar viagem ao vivo por link.
+- Barra lateral: Buscar, Salvos, Viagens (histórico com mini-mapa), Avisos, Offline (baixar a área visível do mapa), Estilo (luz do mapa: auto, aurora, dia, ocaso, noite; cores do holograma: Iris, Bubblegum, Aqua, Chrome, Lime; marcador: seta, gota, estrela, carro) e Ajustes.
+- Botões à direita: luz do mapa, satélite, 3D/2D, bússola e localização.
+- Clique com o botão direito (ou segure no celular) para marcar um ponto.
+- A rota em andamento fica salva e pode ser retomada. Dados ficam só no navegador.
+Você também pode executar comandos se o usuário digitar frases como "rota para Paulista", "cafés por perto", "tema noite", "paleta aqua". Se a pergunta for sobre outra coisa, responda brevemente e com simpatia.`;
+
+let claude = null;
+async function getClaude() {
+  if (claude) return claude;
+  const { default: Anthropic } = await import("@anthropic-ai/sdk");
+  claude = new Anthropic();
+  return claude;
+}
+
+async function askClaude(history) {
+  const client = await getClaude();
+  const messages = history
+    .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.text === "string" && m.text.trim())
+    .slice(-12)
+    .map((m) => ({ role: m.role, content: m.text.slice(0, 1500) }));
+  while (messages.length && messages[0].role !== "user") messages.shift();
+  if (!messages.length) throw new Error("empty");
+  const response = await client.beta.messages.create({
+    model: "claude-opus-5-5",
+    max_tokens: 2000,
+    betas: ["server-side-fallback-2026-07-01"],
+    fallbacks: "default",
+    output_config: { effort: "low" },
+    system: [{ type: "text", text: GUIDE, cache_control: { type: "ephemeral" } }],
+    messages,
+  });
+  if (response.stop_reason === "refusal") return "Hmm, essa eu não consigo responder. Pergunte outra coisa? 💧";
+  return response.content.filter((b) => b.type === "text").map((b) => b.text).join("").trim();
+}
+
 const live = new Map();
 let reports = [];
 try {
@@ -99,6 +143,19 @@ async function api(req, res, url) {
     }
   }
 
+  if (parts[1] === "chat" && req.method === "POST") {
+    const b = await readBody(req);
+    if (!Array.isArray(b.history)) return json(res, 400, { error: "history" });
+    try {
+      const text = await askClaude(b.history);
+      return json(res, 200, { text });
+    } catch (e) {
+      const status = e && typeof e.status === "number" ? e.status : 0;
+      const reason = e && e.code === "ERR_MODULE_NOT_FOUND" ? "sdk" : status === 401 || /credential|api key|auth/i.test(String(e && e.message)) ? "auth" : status === 429 ? "busy" : "error";
+      return json(res, 503, { error: reason });
+    }
+  }
+
   if (parts[1] === "reports") {
     if (req.method === "GET") {
       prune();
@@ -135,7 +192,8 @@ http
     }
     const urlPath = decodeURIComponent(url.pathname);
     const file = path.normalize(path.join(ROOT, urlPath === "/" ? "index.html" : urlPath));
-    if (!file.startsWith(ROOT) || file.startsWith(DATA_DIR)) {
+    const rel = path.relative(ROOT, file).split(path.sep);
+    if (!file.startsWith(ROOT) || file.startsWith(DATA_DIR) || rel[0] === "node_modules" || rel.some((p) => p.startsWith("."))) {
       res.writeHead(403).end();
       return;
     }
