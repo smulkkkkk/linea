@@ -1,19 +1,24 @@
 # LINEA
 
-Navegação holográfica 3D em tempo real. Um GPS minimalista com estética cyber/Y2K, que mostra o mundo inteiro como um globo e te leva a qualquer lugar.
+Mapas e navegação 3D em tempo real, com visual minimalista Y2K. O mundo inteiro como um globo, rotas em holograma e um tema que acompanha o sol.
 
 ## Funcionalidades
 
-- **Globo 3D em tempo real** — o mundo inteiro, com transição suave do globo para a rua.
-- **Sua localização ao vivo** — marcador holográfico que gira com a sua direção.
-- **Busca de endereços** com sugestões enquanto digita (em qualquer país).
-- **Tempo de chegada por modo**: carro, bike e a pé, calculados ao mesmo tempo.
-- **Rota em holograma 3D** — linha brilhante com fluxo animado, parede de luz ao longo do caminho e feixe vertical no destino.
-- **Navegação curva a curva** em português, com distância até a próxima manobra, tempo restante e horário de chegada.
+- **Tema dia e noite automático**, calculado pela posição real do sol onde você está (ou fixo em Dia/Noite).
+- **Globo 3D** com transição suave até o nível da rua, prédios 3D e modo **satélite**.
+- **Localização ao vivo** com direção e círculo de precisão.
+- **Busca de endereços e lugares** no mundo todo, com sugestões enquanto digita.
+- **Categorias por perto**: cafés, restaurantes, postos, mercados, farmácias, estacionamentos, hotéis e hospitais.
+- **Ficha do lugar** com distância, tempo de carro, horário, telefone e site (quando disponíveis).
+- **Lugares salvos, Casa, Trabalho e recentes**, guardados no navegador.
+- **Compartilhar lugar** por link.
+- **Rotas de carro, bike e a pé** calculadas ao mesmo tempo, com **rotas alternativas** e lista de passos.
+- **Rota em holograma**: linha iridescente animada, parede de luz e feixe no destino.
+- **Navegação curva a curva com voz** em português, próxima manobra, velocímetro, visão geral e tela sempre ligada.
 - **Recalcula a rota** sozinho quando você sai do caminho.
-- **Prédios 3D holográficos**, alternância 2D/3D, bússola e botão para voltar ao globo.
-- **Modo SIMULAR** para testar o trajeto no computador.
-- Clique com o botão direito no mapa para definir o destino ali.
+- **Simular** o trajeto para testar no computador.
+- Clique com o botão direito (ou segure no celular) para marcar um ponto no mapa.
+- Instalável como app (PWA). Atalho `/` para buscar.
 
 ## Como rodar
 

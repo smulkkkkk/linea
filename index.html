@@ -1,97 +1,155 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-theme="night">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#04050a" />
-  <meta name="description" content="LINEA — navegação holográfica 3D em tempo real." />
-  <title>LINEA — holographic navigation</title>
-
+  <meta name="theme-color" content="#0b0c10" />
+  <meta name="description" content="LINEA — mapas e navegação 3D em tempo real." />
+  <title>LINEA</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="manifest.webmanifest" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Michroma&family=JetBrains+Mono:wght@300;400;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Michroma&family=Manrope:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link href="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.css" rel="stylesheet" />
   <link href="css/style.css" rel="stylesheet" />
 </head>
-<body>
-  <div id="map" aria-label="Mapa 3D"></div>
+<body data-view="browse">
+  <div id="map" aria-label="Mapa"></div>
 
-  <div class="holo-overlay" aria-hidden="true"></div>
-
-  <header class="brand">
-    <span class="logo">LINEA</span>
-    <span class="status" id="gpsStatus"><i class="dot"></i><span>buscando sinal</span></span>
+  <header class="topbar">
+    <div class="searchbox" id="searchBox">
+      <button class="sb-lead" id="sbLead" aria-label="Voltar">
+        <span class="wordmark">LINEA</span>
+        <span class="sb-back" data-icon="back"></span>
+      </button>
+      <input id="q" type="search" placeholder="Buscar lugares e endereços" autocomplete="off" spellcheck="false" enterkeyhint="search" />
+      <button class="sb-btn" id="qClear" aria-label="Limpar" hidden data-icon="close"></button>
+      <button class="sb-btn sb-menu" id="menuBtn" aria-label="Ajustes" data-icon="dots"></button>
+    </div>
+    <div class="chips" id="chips"></div>
   </header>
 
-  <section class="search glass" id="searchPanel">
-    <div class="field">
-      <span class="field-tag">DE</span>
-      <input id="originInput" type="text" placeholder="Minha localização" autocomplete="off" spellcheck="false" />
+  <section class="panel search-panel" id="searchPanel" hidden>
+    <div class="quick" id="quick">
+      <button class="quick-item" data-slot="home"><span class="qi-ic" data-icon="home"></span><span><b>Casa</b><small id="homeSub">Definir</small></span></button>
+      <button class="quick-item" data-slot="work"><span class="qi-ic" data-icon="work"></span><span><b>Trabalho</b><small id="workSub">Definir</small></span></button>
     </div>
-    <div class="field-sep"></div>
-    <div class="field">
-      <span class="field-tag">PARA</span>
-      <input id="destInput" type="text" placeholder="Para onde vamos?" autocomplete="off" spellcheck="false" />
-      <button class="icon-btn" id="clearBtn" title="Limpar" hidden>✕</button>
+    <div class="list-head">
+      <span class="eyebrow" id="listTitle">Recentes</span>
+      <button class="text-btn" id="clearRecents" hidden>Limpar</button>
     </div>
-    <ul class="suggestions" id="suggestions" role="listbox"></ul>
+    <ul class="results" id="results" role="listbox"></ul>
   </section>
 
-  <nav class="controls">
-    <button class="ctrl glass" id="locateBtn" title="Minha localização">◎</button>
-    <button class="ctrl glass" id="viewBtn" title="Alternar 2D / 3D">3D</button>
-    <button class="ctrl glass" id="globeBtn" title="Ver o globo">◍</button>
-    <button class="ctrl glass" id="compassBtn" title="Apontar para o norte"><span id="compassNeedle">N</span></button>
-  </nav>
-
-  <section class="sheet glass" id="routeSheet" hidden>
+  <section class="panel sheet" id="placeSheet" hidden>
+    <div class="grabber"></div>
     <div class="sheet-head">
-      <div>
-        <div class="eyebrow">DESTINO</div>
-        <div class="dest-name" id="destName">—</div>
+      <div class="sheet-title">
+        <span class="eyebrow" id="plKind">Local</span>
+        <h2 id="plName">—</h2>
+        <p class="muted" id="plAddr"></p>
       </div>
-      <button class="icon-btn" id="closeSheet" title="Fechar">✕</button>
+      <button class="round-btn" id="plClose" aria-label="Fechar" data-icon="close"></button>
     </div>
+    <div class="meta-row" id="plMeta"></div>
+    <div class="place-actions">
+      <button class="btn primary" id="plRoute"><span data-icon="route"></span>Rotas</button>
+      <button class="btn ghost" id="plSave"><span data-icon="star"></span><span>Salvar</span></button>
+      <button class="btn ghost icon-only" id="plShare" aria-label="Compartilhar" data-icon="share"></button>
+    </div>
+    <div class="place-extra" id="plExtra"></div>
+    <div class="set-as">
+      <span class="eyebrow">Definir como</span>
+      <button class="pill" id="plHome"><span data-icon="home"></span>Casa</button>
+      <button class="pill" id="plWork"><span data-icon="work"></span>Trabalho</button>
+    </div>
+  </section>
 
+  <section class="panel sheet dir-sheet" id="dirSheet" hidden>
+    <div class="grabber"></div>
+    <div class="dir-head">
+      <button class="round-btn" id="dirBack" aria-label="Voltar" data-icon="back"></button>
+      <div class="dir-fields">
+        <button class="dir-field" id="dirOrigin"><i class="dot-o"></i><span>Sua localização</span></button>
+        <button class="dir-field" id="dirDest"><i class="dot-d"></i><span>—</span></button>
+      </div>
+      <button class="round-btn" id="dirSwap" aria-label="Inverter" data-icon="swap"></button>
+    </div>
     <div class="modes" id="modes">
-      <button class="mode active" data-mode="car"><span class="mode-ico">▰</span><span class="mode-lbl">carro</span><span class="mode-eta">--</span></button>
-      <button class="mode" data-mode="bike"><span class="mode-ico">◈</span><span class="mode-lbl">bike</span><span class="mode-eta">--</span></button>
-      <button class="mode" data-mode="foot"><span class="mode-ico">◦</span><span class="mode-lbl">a pé</span><span class="mode-eta">--</span></button>
+      <button class="mode active" data-mode="car"><span data-icon="car"></span><b class="mode-eta">--</b></button>
+      <button class="mode" data-mode="bike"><span data-icon="bike"></span><b class="mode-eta">--</b></button>
+      <button class="mode" data-mode="foot"><span data-icon="walk"></span><b class="mode-eta">--</b></button>
     </div>
-
-    <div class="summary">
-      <div><div class="big" id="sumTime">--</div><div class="eyebrow">tempo</div></div>
-      <div><div class="big" id="sumDist">--</div><div class="eyebrow">distância</div></div>
-      <div><div class="big" id="sumArrive">--</div><div class="eyebrow">chegada</div></div>
+    <ul class="route-list" id="routeList"></ul>
+    <div class="dir-actions">
+      <button class="btn primary big" id="goBtn"><span data-icon="play"></span>Iniciar</button>
+      <button class="btn ghost" id="simBtn">Simular</button>
+      <button class="btn ghost icon-only" id="stepsBtn" aria-label="Passos" data-icon="list"></button>
     </div>
-
-    <div class="actions">
-      <button class="btn primary" id="startBtn">INICIAR</button>
-      <button class="btn" id="simBtn" title="Simula o trajeto para testar no computador">SIMULAR</button>
-    </div>
+    <ol class="steps" id="steps" hidden></ol>
   </section>
 
-  <section class="nav-top glass" id="navTop" hidden>
-    <div class="nav-arrow" id="navArrow">↑</div>
-    <div class="nav-text">
-      <div class="nav-dist" id="navDist">--</div>
-      <div class="nav-instr" id="navInstr">Siga em frente</div>
+  <section class="panel sheet" id="settingsSheet" hidden>
+    <div class="grabber"></div>
+    <div class="sheet-head">
+      <div class="sheet-title">
+        <span class="wordmark lg">LINEA</span>
+        <p class="muted">Ajustes</p>
+      </div>
+      <button class="round-btn" id="setClose" aria-label="Fechar" data-icon="close"></button>
     </div>
+    <div class="set-group">
+      <span class="eyebrow">Aparência</span>
+      <div class="segmented" id="themeSeg">
+        <button data-theme-opt="auto"><span data-icon="auto"></span>Auto</button>
+        <button data-theme-opt="day"><span data-icon="sun"></span>Dia</button>
+        <button data-theme-opt="night"><span data-icon="moon"></span>Noite</button>
+      </div>
+      <p class="hint" id="sunInfo"></p>
+    </div>
+    <div class="set-group">
+      <label class="toggle"><span>Instruções por voz</span><input type="checkbox" id="optVoice" /><i></i></label>
+      <label class="toggle"><span>Prédios em 3D</span><input type="checkbox" id="optBuildings" /><i></i></label>
+      <label class="toggle"><span>Rota em holograma</span><input type="checkbox" id="optHolo" /><i></i></label>
+      <label class="toggle"><span>Satélite</span><input type="checkbox" id="optSat" /><i></i></label>
+    </div>
+    <div class="set-group">
+      <button class="text-btn danger" id="clearAll">Apagar histórico e lugares salvos</button>
+    </div>
+    <p class="credits">Mapas © OpenStreetMap · OpenFreeMap · Rotas OSRM/FOSSGIS · Busca Photon</p>
   </section>
 
-  <section class="nav-bottom glass" id="navBottom" hidden>
-    <div><div class="big" id="navRemTime">--</div><div class="eyebrow">restante</div></div>
-    <div><div class="big" id="navRemDist">--</div><div class="eyebrow">distância</div></div>
-    <div><div class="big" id="navArrive">--</div><div class="eyebrow">chegada</div></div>
-    <button class="btn danger" id="stopBtn">SAIR</button>
+  <section class="nav-top" id="navTop" hidden>
+    <div class="nav-card">
+      <div class="nav-arrow" id="navArrow">↑</div>
+      <div class="nav-text">
+        <div class="nav-dist" id="navDist">--</div>
+        <div class="nav-instr" id="navInstr">—</div>
+      </div>
+    </div>
+    <div class="nav-next" id="navNext" hidden></div>
   </section>
 
-  <footer class="telemetry" id="telemetry">
-    <span id="telLat">LAT --</span>
-    <span id="telLon">LON --</span>
-    <span id="telSpd">0 km/h</span>
-    <span id="telHdg">HDG --</span>
-  </footer>
+  <div class="speedo" id="speedo" hidden><b id="speedVal">0</b><small>km/h</small></div>
+
+  <section class="nav-bottom" id="navBottom" hidden>
+    <div class="nav-eta">
+      <b id="navArrive">--:--</b>
+      <span id="navRem">-- · --</span>
+    </div>
+    <button class="round-btn" id="navMute" aria-label="Voz" data-icon="volume"></button>
+    <button class="round-btn" id="navOverview" aria-label="Visão geral" data-icon="overview"></button>
+    <button class="btn danger" id="navExit">Sair</button>
+  </section>
+
+  <nav class="controls" id="controls">
+    <button class="ctrl" id="themeBtn" aria-label="Tema" data-icon="auto"></button>
+    <button class="ctrl" id="layersBtn" aria-label="Satélite" data-icon="layers"></button>
+    <button class="ctrl" id="pitchBtn" aria-label="2D ou 3D"><span class="ctrl-txt">3D</span></button>
+    <button class="ctrl" id="compassBtn" aria-label="Norte"><span id="needle" data-icon="compass"></span></button>
+    <button class="ctrl" id="locateBtn" aria-label="Minha localização" data-icon="locate"></button>
+  </nav>
 
   <div class="toast" id="toast" role="status"></div>
 
