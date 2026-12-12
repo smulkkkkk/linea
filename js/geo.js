@@ -114,6 +114,72 @@ export function nextSunChange(date, lat, lon) {
   return null;
 }
 
+export function sunPhase(date, lat, lon) {
+  const alt = sunAltitude(date, lat, lon);
+  if (alt > 7) return "day";
+  if (alt < -5) return "night";
+  const rising = sunAltitude(new Date(date.getTime() + 15 * 60000), lat, lon) > alt;
+  return rising ? "dawn" : "dusk";
+}
+
+export function encodePolyline(coords, precision = 1e6) {
+  let out = "", pLat = 0, pLon = 0;
+  const enc = (v) => {
+    v = v < 0 ? ~(v << 1) : v << 1;
+    let s = "";
+    while (v >= 0x20) {
+      s += String.fromCharCode((0x20 | (v & 0x1f)) + 63);
+      v >>= 5;
+    }
+    return s + String.fromCharCode(v + 63);
+  };
+  for (const [lon, lat] of coords) {
+    const a = Math.round(lat * precision), b = Math.round(lon * precision);
+    out += enc(a - pLat) + enc(b - pLon);
+    pLat = a;
+    pLon = b;
+  }
+  return out;
+}
+
+export function decodePolyline(str, precision = 1e6) {
+  const coords = [];
+  let i = 0, lat = 0, lon = 0;
+  const next = () => {
+    let result = 0, shift = 0, b;
+    do {
+      b = str.charCodeAt(i++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    return result & 1 ? ~(result >> 1) : result >> 1;
+  };
+  while (i < str.length) {
+    lat += next();
+    lon += next();
+    coords.push([lon / precision, lat / precision]);
+  }
+  return coords;
+}
+
+export function simplify(coords, minDist = 15, max = 400) {
+  if (coords.length < 3) return coords.slice();
+  let out = [coords[0]];
+  for (const c of coords.slice(1)) if (distance(out[out.length - 1], c) >= minDist) out.push(c);
+  if (out[out.length - 1] !== coords[coords.length - 1]) out.push(coords[coords.length - 1]);
+  if (out.length > max) {
+    const step = out.length / max;
+    out = Array.from({ length: max }, (_, k) => out[Math.floor(k * step)]).concat([out[out.length - 1]]);
+  }
+  return out;
+}
+
+const LANE = {
+  left: "↰", right: "↱", "slight left": "↖", "slight right": "↗", "sharp left": "↲", "sharp right": "↳",
+  straight: "↑", uturn: "↶", none: "↑",
+};
+export const laneArrow = (lane) => LANE[lane.valid && lane.valid_indication ? lane.valid_indication : lane.indications?.[0]] || "↑";
+
 export function fmtDuration(s) {
   const m = Math.max(1, Math.round(s / 60));
   if (m < 60) return `${m} min`;
@@ -147,7 +213,7 @@ export function instruction(step) {
   let text;
   switch (type) {
     case "depart": text = `Siga${on}`; break;
-    case "arrive": text = "Você chegou ao destino"; break;
+    case "arrive": text = step.isStop ? "Você chegou à parada" : "Você chegou ao destino"; break;
     case "roundabout":
     case "rotary": text = `Na rotatória, pegue a ${exit || 1}ª saída${into}`; break;
     case "exit roundabout":

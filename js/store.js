@@ -40,6 +40,15 @@ export const store = {
     this.set("favorites", exists ? list.filter((f) => key(f) !== key(p)) : [slim(p), ...list]);
     return !exists;
   },
+  trips() {
+    return this.get("trips", []);
+  },
+  addTrip(trip) {
+    this.set("trips", [trip, ...this.trips()].slice(0, 50));
+  },
+  removeTrip(id) {
+    this.set("trips", this.trips().filter((t) => t.id !== id));
+  },
   saved(slot) {
     return this.get(slot, null);
   },

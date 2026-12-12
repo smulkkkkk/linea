@@ -10,12 +10,34 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Michroma&family=Manrope:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Michroma&family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link href="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.css" rel="stylesheet" />
   <link href="css/style.css" rel="stylesheet" />
 </head>
 <body data-view="browse">
+  <svg class="defs" aria-hidden="true">
+    <filter id="goo">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="7" result="blur" />
+      <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 22 -10" result="goo" />
+      <feComposite in="SourceGraphic" in2="goo" operator="atop" />
+    </filter>
+  </svg>
+
   <div id="map" aria-label="Mapa"></div>
+  <div class="sheen" aria-hidden="true"></div>
+
+  <aside class="rail" id="rail" aria-label="Menu">
+    <div class="rail-goo" aria-hidden="true"><span class="rail-blob" id="railBlob"></span><span class="rail-drop"></span></div>
+    <button class="rail-logo" id="railLogo" aria-label="LINEA" data-icon="drop"></button>
+    <button class="rail-item" data-panel="search" aria-label="Buscar" data-icon="search"></button>
+    <button class="rail-item" data-panel="saved" aria-label="Salvos" data-icon="saved"></button>
+    <button class="rail-item" data-panel="trips" aria-label="Viagens" data-icon="trips"></button>
+    <button class="rail-item" data-panel="reports" aria-label="Avisos" data-icon="alert"></button>
+    <button class="rail-item" data-panel="offline" aria-label="Offline" data-icon="download"></button>
+    <button class="rail-item" data-panel="style" aria-label="Estilo" data-icon="drop"></button>
+    <span class="rail-sep"></span>
+    <button class="rail-item" data-panel="settings" aria-label="Ajustes" data-icon="gear"></button>
+  </aside>
 
   <header class="topbar">
     <div class="searchbox" id="searchBox">
@@ -25,7 +47,7 @@
       </button>
       <input id="q" type="search" placeholder="Buscar lugares e endereços" autocomplete="off" spellcheck="false" enterkeyhint="search" />
       <button class="sb-btn" id="qClear" aria-label="Limpar" hidden data-icon="close"></button>
-      <button class="sb-btn sb-menu" id="menuBtn" aria-label="Ajustes" data-icon="dots"></button>
+      <button class="sb-btn sb-mic" id="micBtn" aria-label="Buscar por voz" hidden data-icon="mic"></button>
     </div>
     <div class="chips" id="chips"></div>
   </header>
@@ -42,6 +64,86 @@
     <ul class="results" id="results" role="listbox"></ul>
   </section>
 
+  <section class="panel sheet side-panel" id="sidePanel" hidden>
+    <div class="grabber"></div>
+    <div class="sheet-head">
+      <div class="sheet-title">
+        <span class="eyebrow" id="sideEyebrow">LINEA</span>
+        <h2 id="sideTitle">—</h2>
+      </div>
+      <button class="round-btn" id="sideClose" aria-label="Fechar" data-icon="close"></button>
+    </div>
+
+    <div class="side-body" data-body="saved">
+      <div class="quick">
+        <button class="quick-item" data-slot="home"><span class="qi-ic" data-icon="home"></span><span><b>Casa</b><small class="slot-sub" data-slot-sub="home">Definir</small></span></button>
+        <button class="quick-item" data-slot="work"><span class="qi-ic" data-icon="work"></span><span><b>Trabalho</b><small class="slot-sub" data-slot-sub="work">Definir</small></span></button>
+      </div>
+      <ul class="results" id="savedList"></ul>
+    </div>
+
+    <div class="side-body" data-body="trips">
+      <div class="stat-row" id="tripStats"></div>
+      <ul class="trip-list" id="tripList"></ul>
+    </div>
+
+    <div class="side-body" data-body="reports">
+      <p class="hint">Marque um aviso onde você está. Ele aparece para quem usa este servidor do LINEA e some em 4 horas.</p>
+      <div class="report-grid" id="reportGrid"></div>
+      <div class="list-head"><span class="eyebrow">Por perto</span></div>
+      <ul class="results" id="reportList"></ul>
+    </div>
+
+    <div class="side-body" data-body="offline">
+      <div class="offline-card">
+        <div class="drop-meter" id="dropMeter"><i id="dropFill"></i><b id="dropPct">0%</b></div>
+        <div>
+          <b id="offTitle">Mapas no aparelho</b>
+          <p class="hint" id="offInfo">Baixe a área visível para navegar sem sinal.</p>
+        </div>
+      </div>
+      <button class="btn primary big" id="offDownload"><span data-icon="download"></span>Baixar área visível</button>
+      <button class="text-btn danger" id="offClear">Apagar mapas baixados</button>
+      <p class="hint">A rota em andamento também fica guardada: se a página fechar, ela pode ser retomada.</p>
+    </div>
+
+    <div class="side-body" data-body="style">
+      <div class="set-group">
+        <span class="eyebrow">Luz do mapa</span>
+        <div class="segmented five" id="themeSeg">
+          <button data-theme-opt="auto"><span data-icon="auto"></span>Auto</button>
+          <button data-theme-opt="dawn"><span data-icon="partly"></span>Aurora</button>
+          <button data-theme-opt="day"><span data-icon="sun"></span>Dia</button>
+          <button data-theme-opt="dusk"><span data-icon="partly"></span>Ocaso</button>
+          <button data-theme-opt="night"><span data-icon="moon"></span>Noite</button>
+        </div>
+        <p class="hint" id="sunInfo"></p>
+      </div>
+      <div class="set-group">
+        <span class="eyebrow">Cor do holograma</span>
+        <div class="swatches" id="swatches"></div>
+      </div>
+      <div class="set-group">
+        <span class="eyebrow">Seu marcador</span>
+        <div class="markers" id="markerPick"></div>
+      </div>
+    </div>
+
+    <div class="side-body" data-body="settings">
+      <div class="set-group">
+        <label class="toggle"><span>Instruções por voz</span><input type="checkbox" id="optVoice" /><i></i></label>
+        <label class="toggle"><span>Prédios em 3D</span><input type="checkbox" id="optBuildings" /><i></i></label>
+        <label class="toggle"><span>Rota em holograma</span><input type="checkbox" id="optHolo" /><i></i></label>
+        <label class="toggle"><span>Satélite</span><input type="checkbox" id="optSat" /><i></i></label>
+        <label class="toggle"><span>Mostrar avisos no mapa</span><input type="checkbox" id="optReports" /><i></i></label>
+      </div>
+      <div class="set-group">
+        <button class="text-btn danger" id="clearAll">Apagar histórico, viagens e lugares salvos</button>
+      </div>
+      <p class="credits">Mapas © OpenStreetMap · OpenFreeMap · Rotas Valhalla/OSRM (FOSSGIS) · Busca Photon · Clima Open-Meteo</p>
+    </div>
+  </section>
+
   <section class="panel sheet" id="placeSheet" hidden>
     <div class="grabber"></div>
     <div class="sheet-head">
@@ -53,6 +155,7 @@
       <button class="round-btn" id="plClose" aria-label="Fechar" data-icon="close"></button>
     </div>
     <div class="meta-row" id="plMeta"></div>
+    <div class="weather" id="plWeather" hidden></div>
     <div class="place-actions">
       <button class="btn primary" id="plRoute"><span data-icon="route"></span>Rotas</button>
       <button class="btn ghost" id="plSave"><span data-icon="star"></span><span>Salvar</span></button>
@@ -70,11 +173,15 @@
     <div class="grabber"></div>
     <div class="dir-head">
       <button class="round-btn" id="dirBack" aria-label="Voltar" data-icon="back"></button>
-      <div class="dir-fields">
-        <button class="dir-field" id="dirOrigin"><i class="dot-o"></i><span>Sua localização</span></button>
-        <button class="dir-field" id="dirDest"><i class="dot-d"></i><span>—</span></button>
-      </div>
+      <div class="dir-fields" id="dirFields"></div>
       <button class="round-btn" id="dirSwap" aria-label="Inverter" data-icon="swap"></button>
+    </div>
+    <div class="dir-tools">
+      <button class="pill" id="addStop"><span data-icon="plus"></span>Parada</button>
+      <span class="tool-sep"></span>
+      <button class="pill avoid" data-avoid="toll">Sem pedágio</button>
+      <button class="pill avoid" data-avoid="highway">Sem rodovia</button>
+      <button class="pill avoid" data-avoid="ferry">Sem balsa</button>
     </div>
     <div class="modes" id="modes">
       <button class="mode active" data-mode="car"><span data-icon="car"></span><b class="mode-eta">--</b></button>
@@ -90,35 +197,29 @@
     <ol class="steps" id="steps" hidden></ol>
   </section>
 
-  <section class="panel sheet" id="settingsSheet" hidden>
+  <section class="panel sheet" id="watchSheet" hidden>
     <div class="grabber"></div>
     <div class="sheet-head">
       <div class="sheet-title">
-        <span class="wordmark lg">LINEA</span>
-        <p class="muted">Ajustes</p>
+        <span class="eyebrow"><span class="live-dot"></span>Ao vivo</span>
+        <h2 id="watchTitle">Acompanhando viagem</h2>
+        <p class="muted" id="watchSub">Conectando…</p>
       </div>
-      <button class="round-btn" id="setClose" aria-label="Fechar" data-icon="close"></button>
+      <button class="round-btn" id="watchClose" aria-label="Fechar" data-icon="close"></button>
     </div>
-    <div class="set-group">
-      <span class="eyebrow">Aparência</span>
-      <div class="segmented" id="themeSeg">
-        <button data-theme-opt="auto"><span data-icon="auto"></span>Auto</button>
-        <button data-theme-opt="day"><span data-icon="sun"></span>Dia</button>
-        <button data-theme-opt="night"><span data-icon="moon"></span>Noite</button>
-      </div>
-      <p class="hint" id="sunInfo"></p>
+    <div class="summary3">
+      <div><b id="watchEta">--:--</b><span class="eyebrow">chegada</span></div>
+      <div><b id="watchRem">--</b><span class="eyebrow">falta</span></div>
+      <div><b id="watchSpd">--</b><span class="eyebrow">km/h</span></div>
     </div>
-    <div class="set-group">
-      <label class="toggle"><span>Instruções por voz</span><input type="checkbox" id="optVoice" /><i></i></label>
-      <label class="toggle"><span>Prédios em 3D</span><input type="checkbox" id="optBuildings" /><i></i></label>
-      <label class="toggle"><span>Rota em holograma</span><input type="checkbox" id="optHolo" /><i></i></label>
-      <label class="toggle"><span>Satélite</span><input type="checkbox" id="optSat" /><i></i></label>
-    </div>
-    <div class="set-group">
-      <button class="text-btn danger" id="clearAll">Apagar histórico e lugares salvos</button>
-    </div>
-    <p class="credits">Mapas © OpenStreetMap · OpenFreeMap · Rotas OSRM/FOSSGIS · Busca Photon</p>
   </section>
+
+  <div class="resume panel" id="resumeBar" hidden>
+    <span class="qi-ic" data-icon="route"></span>
+    <span class="resume-text"><b>Rota em andamento</b><small id="resumeSub">—</small></span>
+    <button class="btn primary" id="resumeGo">Retomar</button>
+    <button class="round-btn" id="resumeNo" aria-label="Descartar" data-icon="close"></button>
+  </div>
 
   <section class="nav-top" id="navTop" hidden>
     <div class="nav-card">
@@ -128,23 +229,30 @@
         <div class="nav-instr" id="navInstr">—</div>
       </div>
     </div>
+    <div class="lanes" id="lanes" hidden></div>
     <div class="nav-next" id="navNext" hidden></div>
   </section>
 
-  <div class="speedo" id="speedo" hidden><b id="speedVal">0</b><small>km/h</small></div>
+  <div class="speedo" id="speedo" hidden>
+    <div class="speed-bubble" id="speedBubble"><b id="speedVal">0</b><small>km/h</small></div>
+    <div class="limit-sign" id="limitSign" hidden><b id="limitVal">--</b></div>
+  </div>
 
   <section class="nav-bottom" id="navBottom" hidden>
     <div class="nav-eta">
       <b id="navArrive">--:--</b>
       <span id="navRem">-- · --</span>
     </div>
+    <button class="round-btn" id="navReport" aria-label="Avisar" data-icon="alert"></button>
+    <button class="round-btn" id="navLive" aria-label="Compartilhar ao vivo" data-icon="live"></button>
     <button class="round-btn" id="navMute" aria-label="Voz" data-icon="volume"></button>
     <button class="round-btn" id="navOverview" aria-label="Visão geral" data-icon="overview"></button>
     <button class="btn danger" id="navExit">Sair</button>
   </section>
+  <div class="nav-report panel" id="navReportBox" hidden></div>
 
   <nav class="controls" id="controls">
-    <button class="ctrl" id="themeBtn" aria-label="Tema" data-icon="auto"></button>
+    <button class="ctrl" id="themeBtn" aria-label="Luz do mapa" data-icon="auto"></button>
     <button class="ctrl" id="layersBtn" aria-label="Satélite" data-icon="layers"></button>
     <button class="ctrl" id="pitchBtn" aria-label="2D ou 3D"><span class="ctrl-txt">3D</span></button>
     <button class="ctrl" id="compassBtn" aria-label="Norte"><span id="needle" data-icon="compass"></span></button>

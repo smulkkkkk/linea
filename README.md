@@ -1,28 +1,38 @@
 # LINEA
 
-Mapas e navegação 3D em tempo real, com visual minimalista Y2K. O mundo inteiro como um globo, rotas em holograma e um tema que acompanha o sol.
+Mapas e navegação 3D em tempo real, com visual Y2K molhado: vidro líquido, gotas e brilho iridescente. O mundo inteiro como um globo, rotas em holograma e uma luz que acompanha o sol.
 
 ## Funcionalidades
 
-- **Tema dia e noite automático**, calculado pela posição real do sol onde você está (ou fixo em Dia/Noite).
-- **Globo 3D** com transição suave até o nível da rua, prédios 3D e modo **satélite**.
-- **Localização ao vivo** com direção e círculo de precisão.
-- **Busca de endereços e lugares** no mundo todo, com sugestões enquanto digita.
-- **Categorias por perto**: cafés, restaurantes, postos, mercados, farmácias, estacionamentos, hotéis e hospitais.
-- **Ficha do lugar** com distância, tempo de carro, horário, telefone e site (quando disponíveis).
-- **Lugares salvos, Casa, Trabalho e recentes**, guardados no navegador.
-- **Compartilhar lugar** por link.
-- **Rotas de carro, bike e a pé** calculadas ao mesmo tempo, com **rotas alternativas** e lista de passos.
-- **Rota em holograma**: linha iridescente animada, parede de luz e feixe no destino.
-- **Navegação curva a curva com voz** em português, próxima manobra, velocímetro, visão geral e tela sempre ligada.
-- **Recalcula a rota** sozinho quando você sai do caminho.
-- **Simular** o trajeto para testar no computador.
-- Clique com o botão direito (ou segure no celular) para marcar um ponto no mapa.
+**Mapa e visual**
+- **Luz pelo horário real**: aurora rosa, dia, pôr do sol dourado e noite, calculados pela posição do sol onde você está (ou fixos).
+- **Paletas do holograma**: Iris, Bubblegum, Aqua, Chrome e Lime.
+- **Marcador personalizável**: seta, gota, estrela ou carro.
+- **Barra lateral líquida** com uma gota que escorre até a opção escolhida.
+- **Globo 3D**, prédios 3D e modo **satélite**.
+
+**Busca e lugares**
+- **Busca de endereços e lugares** no mundo todo, também por **voz** (Chrome e Edge).
+- **Categorias por perto**: cafés, restaurantes, postos, mercados, farmácias e outras.
+- **Ficha do lugar** com distância, tempo de carro e **clima no destino**.
+- **Salvos, Casa, Trabalho e recentes**; compartilhar lugar por link.
+
+**Rotas e navegação**
+- **Carro, bike e a pé** ao mesmo tempo, com **rotas alternativas**.
+- **Até 3 paradas** por rota.
+- **Evitar pedágio, rodovia e balsa.**
+- **Navegação com voz** em português, com **faixas recomendadas** e **limite de velocidade** (o velocímetro fica vermelho acima do limite).
+- **Recalcula a rota** sozinho; **simular** o trajeto para testar.
+- **Viagem ao vivo**: compartilhe um link e a outra pessoa acompanha você chegando.
+- **Histórico de viagens** com mini-mapa de cada trajeto.
+- **Avisos da comunidade**: buraco, blitz, alagamento, acidente, obra e perigo.
+
+**Offline**
+- **Baixar a área visível** do mapa para usar sem sinal.
+- A rota em andamento fica salva e pode ser **retomada** se a página fechar.
 - Instalável como app (PWA). Atalho `/` para buscar.
 
 ## Como rodar
-
-Precisa de um servidor local (a geolocalização só funciona em `localhost` ou `https`).
 
 ```bash
 npm start
@@ -30,12 +40,15 @@ npm start
 
 Depois abra <http://localhost:5280>.
 
+Viagem ao vivo e avisos usam o servidor do próprio projeto (`server.js`). Por isso, só funcionam rodando com `npm start`, não em hospedagem estática.
+
 ## Tecnologias
 
-- [MapLibre GL JS](https://maplibre.org/) — mapa 3D e globo
-- [OpenFreeMap](https://openfreemap.org/) — mapas vetoriais (dados © OpenStreetMap)
-- [Photon](https://photon.komoot.io/) — busca de endereços
-- [OSRM / FOSSGIS](https://routing.openstreetmap.de/) — rotas de carro, bike e a pé
+- [MapLibre GL JS](https://maplibre.org/): mapa 3D e globo
+- [OpenFreeMap](https://openfreemap.org/): mapas vetoriais (dados © OpenStreetMap)
+- [Photon](https://photon.komoot.io/): busca de endereços
+- [Valhalla / FOSSGIS](https://valhalla1.openstreetmap.de/): rotas, faixas e limites de velocidade ([OSRM](https://routing.openstreetmap.de/) como reserva)
+- [Open-Meteo](https://open-meteo.com/): clima
 
 Nenhuma chave de API é necessária.
 

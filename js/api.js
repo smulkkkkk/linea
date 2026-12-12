@@ -180,18 +180,115 @@ async function nearbyOverpass(cat, center, radius, signal) {
     .sort((a, b) => b.named - a.named);
 }
 
-export async function getRoutes(mode, from, to, signal) {
-  const coords = `${from[0]},${from[1]};${to[0]},${to[1]}`;
-  const url = `${ROUTERS[mode]}/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true&alternatives=true`;
-  const res = await fetch(url, { signal });
+const VALHALLA = "https://valhalla1.openstreetmap.de";
+const COSTING = { car: "auto", bike: "bicycle", foot: "pedestrian" };
+
+function normalize(r, mode, engine) {
+  const lastLeg = r.legs.length - 1;
+  const steps = r.legs.flatMap((l, li) =>
+    l.steps.map((st) => (st.maneuver.type === "arrive" && li < lastLeg ? { ...st, isStop: true } : st))
+  );
+  return { mode, engine, geometry: r.geometry, distance: r.distance, duration: r.duration, steps, legs: r.legs.length };
+}
+
+async function valhallaRoutes(mode, points, avoid, signal) {
+  const opt = {};
+  if (mode === "car") {
+    opt.auto = { use_tolls: avoid.toll ? 0 : 0.5, use_highways: avoid.highway ? 0 : 1, use_ferry: avoid.ferry ? 0 : 0.5 };
+  } else {
+    opt[COSTING[mode]] = { use_ferry: avoid.ferry ? 0 : 0.5 };
+  }
+  const body = {
+    locations: points.map((p) => ({ lon: p[0], lat: p[1], type: "break" })),
+    costing: COSTING[mode],
+    costing_options: opt,
+    format: "osrm",
+    shape_format: "geojson",
+    language: "pt-BR",
+    units: "kilometers",
+  };
+  if (points.length === 2) body.alternates = 2;
+  const res = await fetch(VALHALLA + "/route", { method: "POST", body: JSON.stringify(body), signal });
+  if (!res.ok) throw new Error("valhalla");
+  const data = await res.json();
+  if (!data.routes?.length) throw new Error("noroute");
+  return data.routes.map((r) => normalize(r, mode, "valhalla"));
+}
+
+async function osrmRoutes(mode, points, signal) {
+  const coords = points.map((p) => `${p[0]},${p[1]}`).join(";");
+  const alt = points.length === 2 ? "&alternatives=true" : "";
+  const res = await fetch(`${ROUTERS[mode]}/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true${alt}`, { signal });
   if (!res.ok) throw new Error("route");
   const data = await res.json();
   if (data.code !== "Ok" || !data.routes.length) throw new Error("noroute");
-  return data.routes.map((r) => ({
-    mode,
-    geometry: r.geometry,
-    distance: r.distance,
-    duration: r.duration,
-    steps: r.legs.flatMap((l) => l.steps),
-  }));
+  return data.routes.map((r) => normalize(r, mode, "osrm"));
+}
+
+export async function getRoutes(mode, points, avoid = {}, signal) {
+  try {
+    return await valhallaRoutes(mode, points, avoid, signal);
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    return osrmRoutes(mode, points, signal);
+  }
+}
+
+export async function speedLimits(encoded, signal) {
+  const body = {
+    encoded_polyline: encoded,
+    shape_match: "map_snap",
+    costing: "auto",
+    filters: { attributes: ["edge.speed_limit", "edge.begin_shape_index", "edge.end_shape_index", "shape"], action: "include" },
+  };
+  const res = await fetch(VALHALLA + "/trace_attributes", { method: "POST", body: JSON.stringify(body), signal });
+  if (!res.ok) throw new Error("limits");
+  const data = await res.json();
+  if (!data.shape || !data.edges) throw new Error("limits");
+  return data;
+}
+
+const WMO = [
+  [[0], "sun", "Céu limpo"], [[1, 2], "partly", "Poucas nuvens"], [[3], "cloud", "Nublado"], [[45, 48], "fog", "Neblina"],
+  [[51, 53, 55, 56, 57], "drizzle", "Garoa"], [[61, 63, 65, 66, 67, 80, 81, 82], "rain", "Chuva"],
+  [[71, 73, 75, 77, 85, 86], "snow", "Neve"], [[95, 96, 99], "storm", "Tempestade"],
+];
+
+export async function weather(coord, signal) {
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${coord[1].toFixed(3)}&longitude=${coord[0].toFixed(3)}&current=temperature_2m,apparent_temperature,weather_code,is_day,wind_speed_10m&timezone=auto`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error("weather");
+  const c = (await res.json()).current;
+  const w = WMO.find(([codes]) => codes.includes(c.weather_code)) || [[], "cloud", "Tempo"];
+  return {
+    temp: Math.round(c.temperature_2m),
+    feels: Math.round(c.apparent_temperature),
+    wind: Math.round(c.wind_speed_10m),
+    icon: w[1] === "sun" && !c.is_day ? "moon" : w[1],
+    label: w[2],
+  };
+}
+
+export async function postLive(id, payload) {
+  const res = await fetch(`/api/live/${id}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  if (!res.ok) throw new Error("live");
+}
+
+export async function getLive(id) {
+  const res = await fetch(`/api/live/${id}`, { cache: "no-store" });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error("live");
+  return res.json();
+}
+
+export async function getReports(bbox) {
+  const res = await fetch(`/api/reports?bbox=${bbox.map((v) => v.toFixed(4)).join(",")}`, { cache: "no-store" });
+  if (!res.ok) throw new Error("reports");
+  return res.json();
+}
+
+export async function postReport(type, coord) {
+  const res = await fetch("/api/reports", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, coord }) });
+  if (!res.ok) throw new Error("report");
+  return res.json();
 }

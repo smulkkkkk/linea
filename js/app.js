@@ -1,40 +1,67 @@
-import { makeStyle } from "./map-style.js";
-import { searchPlaces, reverse, getRoutes, nearby, CATEGORIES, kindLabel } from "./api.js";
+import { makeStyle, HOLO, routeColors } from "./map-style.js";
+import {
+  searchPlaces, reverse, getRoutes, nearby, CATEGORIES, kindLabel, speedLimits, weather,
+  postLive, getLive, getReports, postReport,
+} from "./api.js";
 import {
   distance, bearing, indexLine, project, pointAt, sliceFrom, wallPolygons, circle,
-  fmtDuration, fmtDistance, fmtClock, instruction, spokenInstruction, isDaytime, nextSunChange,
+  fmtDuration, fmtDistance, fmtClock, instruction, spokenInstruction, sunPhase, nextSunChange,
+  encodePolyline, decodePolyline, simplify, laneArrow,
 } from "./geo.js";
 import { store } from "./store.js";
 import { voice } from "./voice.js";
 import { icon, hydrateIcons } from "./icons.js";
+import { registerSW, downloadRegion, offlineStats, clearOffline } from "./offline.js";
+import { initRipples, splash, moveBlob } from "./fx.js";
 
 const $ = (id) => document.getElementById(id);
 const empty = () => ({ type: "FeatureCollection", features: [] });
 const WIDE = () => innerWidth > 720;
+const uid = (n = 10) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => "abcdefghijklmnopqrstuvwxyz0123456789"[b % 36]).join("");
 
-const settings = { theme: "auto", voice: true, buildings: true, holo: true, satellite: false, ...store.get("settings", {}) };
+const settings = {
+  theme: "auto", palette: "iris", marker: "arrow", voice: true, buildings: true, holo: true, satellite: false, reports: true,
+  ...store.get("settings", {}),
+};
+settings.avoid = { toll: false, highway: false, ferry: false, ...(settings.avoid || {}) };
 const saveSettings = () => store.set("settings", settings);
 voice.enabled = settings.voice;
 
 const state = {
   me: null, heading: null, speed: 0, accuracy: null,
-  view: "browse", returnView: "browse", searchTarget: "place",
-  place: null, origin: null, dest: null, placeResults: [],
+  view: "browse", returnView: "browse", searchTarget: "place", panel: null,
+  place: null, origin: null, dest: null, stops: [], placeResults: [],
   mode: "car", routes: {}, routeIdx: 0, line: null,
   navigating: false, simulating: false, following: true,
-  stepCum: [], spoken: {}, offRoute: 0, rerouting: false,
+  stepCum: [], spoken: {}, offRoute: 0, rerouting: false, limits: null, navInfo: null, rec: null,
+  live: null, watch: null, reports: [], reportsDown: false, tripShown: false, autoStart: false,
   pitched: true, theme: null, spinning: true, wakeLock: null,
 };
 
+const PHASE_LABEL = { day: "dia", dawn: "amanhecer", dusk: "pôr do sol", night: "noite" };
+const THEME_ICON = { auto: "auto", dawn: "partly", day: "sun", dusk: "partly", night: "moon" };
+const REPORT_TYPES = [
+  { id: "buraco", label: "Buraco", icon: "pothole", color: "#a78bfa" },
+  { id: "blitz", label: "Blitz", icon: "police", color: "#6c8cff" },
+  { id: "alagamento", label: "Alagamento", icon: "flood", color: "#38bdf8" },
+  { id: "acidente", label: "Acidente", icon: "crash", color: "#ff5f7a" },
+  { id: "obra", label: "Obra", icon: "works", color: "#f5a524" },
+  { id: "perigo", label: "Perigo", icon: "alert", color: "#ff8fd8" },
+];
+const reportType = (id) => REPORT_TYPES.find((r) => r.id === id) || REPORT_TYPES[5];
+
 hydrateIcons();
+initRipples();
+registerSW();
 
 function initialTheme() {
   if (settings.theme !== "auto") return settings.theme;
   const h = new Date().getHours();
-  return h >= 6 && h < 18 ? "day" : "night";
+  return h >= 6 && h < 17 ? "day" : h >= 17 && h < 19 ? "dusk" : h >= 5 && h < 6 ? "dawn" : "night";
 }
 state.theme = initialTheme();
 document.documentElement.dataset.theme = state.theme;
+applyPaletteUI();
 
 const map = new maplibregl.Map({
   container: "map",
@@ -44,7 +71,6 @@ const map = new maplibregl.Map({
   maxPitch: 80,
   attributionControl: { compact: true },
 });
-
 const src = (id) => map.getSource(id);
 
 function spin() {
@@ -59,11 +85,16 @@ const stopSpin = () => (state.spinning = false);
 ["mousedown", "touchstart", "wheel"].forEach((ev) => map.on(ev, stopSpin));
 
 map.on("load", () => {
+  styleReady = true;
   spin();
   animateFlow();
   applyTheme(true);
   setInterval(() => applyTheme(), 60000);
-  openFromUrl();
+  const params = new URLSearchParams(location.search);
+  if (params.get("watch")) startWatch(params.get("watch"));
+  else openFromUrl(params);
+  checkResume();
+  loadReports();
 });
 
 const DASHES = [
@@ -89,36 +120,50 @@ function themeCenter() {
 function resolveTheme() {
   if (settings.theme !== "auto") return settings.theme;
   const c = themeCenter();
-  return isDaytime(new Date(), c[1], c[0]) ? "day" : "night";
+  return sunPhase(new Date(), c[1], c[0]);
 }
 
 function applyTheme(force = false) {
   const t = resolveTheme();
-  updateThemeUI(t);
-  if (t === state.theme && !force) return;
+  const changed = t !== state.theme;
   state.theme = t;
+  updateThemeUI();
+  if (!changed && !force) return;
   document.documentElement.dataset.theme = t;
-  document.querySelector('meta[name="theme-color"]').content = t === "day" ? "#eef0f5" : "#0b0c10";
-  if (!map.isStyleLoaded() && !force) return;
-  const st = makeStyle(t, settings);
+  document.querySelector('meta[name="theme-color"]').content = t === "night" ? "#0b0c10" : "#eef0f5";
+  restyle();
+}
+
+let styleReady = false;
+function restyle() {
+  applyPaletteUI();
+  refreshMarkers();
+  if (!styleReady) return;
+  const st = makeStyle(state.theme, settings);
   for (const layer of st.layers) {
     if (!map.getLayer(layer.id)) continue;
     for (const [k, v] of Object.entries(layer.paint || {})) map.setPaintProperty(layer.id, k, v);
   }
   map.setSky(st.sky);
+  map.setLight(st.light);
 }
 
-function updateThemeUI(t) {
-  const name = settings.theme === "auto" ? "auto" : settings.theme === "day" ? "sun" : "moon";
-  $("themeBtn").innerHTML = icon(name);
+function applyPaletteUI() {
+  const h = HOLO[settings.palette] || HOLO.iris;
+  document.documentElement.style.setProperty("--iri-stops", h.ui);
+}
+
+function updateThemeUI() {
+  $("themeBtn").innerHTML = icon(THEME_ICON[settings.theme]);
   document.querySelectorAll("[data-theme-opt]").forEach((b) => b.classList.toggle("active", b.dataset.themeOpt === settings.theme));
   const c = themeCenter();
   const next = nextSunChange(new Date(), c[1], c[0]);
-  const now = t === "day" ? "dia" : "noite";
-  const when = next ? `${next.type === "sunset" ? "Pôr do sol" : "Nascer do sol"} às ${next.date.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}` : "";
+  const when = next
+    ? `${next.type === "sunset" ? "Pôr do sol" : "Nascer do sol"} às ${next.date.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
+    : "";
   $("sunInfo").textContent = settings.theme === "auto"
-    ? `Segue o sol onde você está. Agora: ${now}${when ? ` · ${when}` : ""}.`
-    : `Tema fixo em ${settings.theme === "day" ? "dia" : "noite"}.${when ? ` ${when}.` : ""}`;
+    ? `Segue o sol onde você está. Agora: ${PHASE_LABEL[state.theme]}${when ? ` · ${when}` : ""}.`
+    : `Luz fixa em ${PHASE_LABEL[settings.theme]}.${when ? ` ${when}.` : ""}`;
 }
 
 function setTheme(mode) {
@@ -127,46 +172,101 @@ function setTheme(mode) {
   applyTheme(true);
 }
 
+const MARKERS = {
+  arrow: '<path d="M12 2.2 L20 21 L12 16.6 L4 21 Z" fill="url(#G)" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>',
+  drop: '<path d="M12 2.3c4 5 7 8.6 7 12.3a7 7 0 01-14 0c0-3.7 3-7.3 7-12.3z" fill="url(#G)" stroke="#fff" stroke-width="1.2"/><ellipse cx="9.4" cy="13.4" rx="1.5" ry="2.6" fill="#fff" opacity=".75"/>',
+  star: '<path d="M12 1.6c.9 6.3 3.7 9.1 10 10-6.3.9-9.1 3.7-10 10-.9-6.3-3.7-9.1-10-10 6.3-.9 9.1-3.7 10-10z" fill="url(#G)" stroke="#fff" stroke-width="1"/>',
+  car: '<rect x="6.3" y="2.4" width="11.4" height="19.2" rx="4.6" fill="url(#G)" stroke="#fff" stroke-width="1.1"/><rect x="8.2" y="6" width="7.6" height="4.2" rx="1.6" fill="#15161c" opacity=".5"/><rect x="8.2" y="15.2" width="7.6" height="3" rx="1.2" fill="#15161c" opacity=".35"/>',
+};
+const MARKER_LABEL = { arrow: "Seta", drop: "Gota", star: "Estrela", car: "Carro" };
+
+function markerSVG(kind, colors) {
+  const id = `g${uid(6)}`;
+  return `<svg viewBox="0 0 24 24"><defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="${colors[0]}"/><stop offset=".5" stop-color="${colors[1]}"/><stop offset="1" stop-color="${colors[2]}"/></linearGradient></defs>
+    ${(MARKERS[kind] || MARKERS.arrow).replaceAll("url(#G)", `url(#${id})`)}</svg>`;
+}
+
 const meEl = document.createElement("div");
 meEl.className = "me";
-meEl.innerHTML = `<svg viewBox="0 0 24 24"><defs><linearGradient id="meg" x1="0" y1="0" x2="1" y2="1">
-  <stop offset="0" stop-color="#7ef3ff"/><stop offset=".5" stop-color="#a99cff"/><stop offset="1" stop-color="#ffa3dc"/></linearGradient></defs>
-  <path d="M12 2.2 L20 21 L12 16.6 L4 21 Z" fill="url(#meg)" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
 const meMarker = new maplibregl.Marker({ element: meEl, rotationAlignment: "map", pitchAlignment: "map" });
+
+const friendEl = document.createElement("div");
+friendEl.className = "me friend";
+const friendMarker = new maplibregl.Marker({ element: friendEl, rotationAlignment: "map", pitchAlignment: "map" });
 
 const destEl = document.createElement("div");
 destEl.className = "beacon";
-const destMarker = new maplibregl.Marker({ element: destEl });
+const destMarker = new maplibregl.Marker({ element: destEl, anchor: "bottom", offset: [0, -4] });
 
 const originEl = document.createElement("div");
 originEl.className = "origin-dot";
 const originMarker = new maplibregl.Marker({ element: originEl });
 
+function refreshMarkers() {
+  meEl.innerHTML = markerSVG(settings.marker, HOLO[settings.palette].night);
+  friendEl.innerHTML = markerSVG("car", ["#ffb3c8", "#ff5f7a", "#ff9ee8"]);
+}
+refreshMarkers();
+
 let toastTimer;
 function toast(msg, ms = 3000) {
   const t = $("toast");
+  t.classList.remove("show");
+  void t.offsetWidth;
   t.textContent = msg;
   t.classList.add("show");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove("show"), ms);
 }
 
+function stagger(list) {
+  [...list.children].forEach((el, i) => el.style.setProperty("--i", Math.min(i, 14)));
+}
+
 function setView(v) {
-  if (v !== "search" && v !== "settings") state.returnView = v;
+  if (!["search", "side"].includes(v)) state.returnView = v;
   state.view = v;
   document.body.dataset.view = v;
   $("searchPanel").hidden = v !== "search";
   $("placeSheet").hidden = v !== "place";
   $("dirSheet").hidden = v !== "directions";
-  $("settingsSheet").hidden = v !== "settings";
+  $("sidePanel").hidden = v !== "side";
+  $("watchSheet").hidden = v !== "watch";
   $("navTop").hidden = v !== "nav";
   $("navBottom").hidden = v !== "nav";
   $("speedo").hidden = v !== "nav";
+  if (v !== "nav") $("navReportBox").hidden = true;
+  if (v !== "side") {
+    state.panel = null;
+    if (state.tripShown) {
+      state.tripShown = false;
+      if (!state.line) clearRouteLayers();
+    }
+    setRailActive(v === "search" ? "search" : null);
+  }
+}
+
+function setRailActive(panel) {
+  let target = null;
+  document.querySelectorAll(".rail-item").forEach((b) => {
+    const on = b.dataset.panel === panel;
+    b.classList.toggle("active", on);
+    if (on) target = b;
+  });
+  const blob = $("railBlob");
+  const drop = document.querySelector(".rail-drop");
+  if (!target) {
+    blob.classList.remove("on");
+    return;
+  }
+  moveBlob(blob, target, WIDE());
+  drop.style.setProperty("--pos", blob.style.getPropertyValue("--pos"));
 }
 
 function sidePadding() {
   return WIDE()
-    ? { top: 90, bottom: 90, left: 470, right: 90 }
+    ? { top: 90, bottom: 90, left: 540, right: 90 }
     : { top: 120, bottom: Math.round(innerHeight * 0.62), left: 40, right: 40 };
 }
 
@@ -219,6 +319,7 @@ function startGPS() {
         if (state.view === "browse" && !state.place) {
           map.flyTo({ center: coord, zoom: 16, pitch: state.pitched ? 55 : 0, bearing: -15, duration: 4000, essential: true });
         }
+        if (state.autoStart) maybeAutoStart();
       }
     },
     (err) => {
@@ -234,7 +335,7 @@ function onPosition(coord, heading, speed) {
   if (!meMarker._map) meMarker.addTo(map);
   if (heading != null) meMarker.setRotation(heading);
   if (state.navigating) {
-    $("speedVal").textContent = Math.round((speed || 0) * 3.6);
+    updateSpeed(speed || 0);
     navTick(coord, heading);
   }
 }
@@ -245,22 +346,21 @@ let searchCtl = null;
 let listItems = [];
 let selIndex = -1;
 
-function buildChips() {
-  const wrap = $("chips");
-  CATEGORIES.forEach((cat) => {
-    const b = document.createElement("button");
-    b.className = "chip";
-    b.innerHTML = `${icon(cat.icon)}<span>${cat.label}</span>`;
-    b.addEventListener("click", () => runCategory(cat, b));
-    wrap.appendChild(b);
-  });
-}
-buildChips();
+CATEGORIES.forEach((cat, i) => {
+  const b = document.createElement("button");
+  b.className = "chip";
+  b.style.setProperty("--i", i);
+  b.innerHTML = `${icon(cat.icon)}<span>${cat.label}</span>`;
+  b.addEventListener("click", () => runCategory(cat, b));
+  $("chips").appendChild(b);
+});
+document.querySelectorAll(".ctrl").forEach((c, i) => c.style.setProperty("--i", i));
+
+const PLACEHOLDERS = { place: "Buscar lugares e endereços", origin: "Escolher ponto de partida", dest: "Escolher destino", stop: "Adicionar uma parada" };
 
 function openSearch(target = "place") {
   state.searchTarget = target;
-  const placeholders = { place: "Buscar lugares e endereços", origin: "Escolher ponto de partida", dest: "Escolher destino" };
-  q.placeholder = placeholders[target];
+  q.placeholder = PLACEHOLDERS[target.startsWith("stop") ? "stop" : target];
   if (target !== "place") q.value = "";
   setView("search");
   $("qClear").hidden = !q.value;
@@ -272,9 +372,8 @@ function openSearch(target = "place") {
 function closeSearch() {
   q.blur();
   searchCtl?.abort();
-  const back = state.returnView === "search" ? "browse" : state.returnView;
   if (state.searchTarget !== "place") setView("directions");
-  else setView(back === "place" && state.place ? "place" : "browse");
+  else setView(state.returnView === "place" && state.place ? "place" : "browse");
 }
 
 q.addEventListener("focus", () => {
@@ -285,10 +384,7 @@ q.addEventListener("input", () => {
   $("qClear").hidden = !q.value;
   clearTimeout(searchTimer);
   const v = q.value.trim();
-  if (v.length < 2) {
-    renderHome();
-    return;
-  }
+  if (v.length < 2) return renderHome();
   searchTimer = setTimeout(() => runSearch(v), 280);
 });
 
@@ -302,15 +398,10 @@ q.addEventListener("keydown", (e) => {
     e.preventDefault();
     const it = listItems[selIndex >= 0 ? selIndex : 0];
     if (it) choose(it);
-  } else if (e.key === "Escape") {
-    closeSearch();
-  }
+  } else if (e.key === "Escape") closeSearch();
 });
 
-$("sbLead").addEventListener("click", () => {
-  if (state.view === "search") closeSearch();
-  else q.focus();
-});
+$("sbLead").addEventListener("click", () => (state.view === "search" ? closeSearch() : q.focus()));
 
 $("qClear").addEventListener("click", () => {
   q.value = "";
@@ -322,13 +413,52 @@ $("qClear").addEventListener("click", () => {
   q.focus();
 });
 
-function renderHome() {
-  $("quick").hidden = state.searchTarget !== "place";
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (SR) {
+  $("micBtn").hidden = false;
+  let rec = null;
+  $("micBtn").addEventListener("click", () => {
+    if (rec) return rec.stop();
+    rec = new SR();
+    rec.lang = "pt-BR";
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    $("micBtn").classList.add("listening");
+    toast("Pode falar…", 2000);
+    rec.onresult = (e) => {
+      const text = [...e.results].map((r) => r[0].transcript).join(" ");
+      q.value = text;
+      $("qClear").hidden = !text;
+      if (e.results[e.results.length - 1].isFinal) {
+        if (state.view !== "search") openSearch(state.view === "directions" ? state.searchTarget : "place");
+        runSearch(text.trim());
+      }
+    };
+    rec.onerror = () => toast("Não consegui ouvir. Tente de novo.");
+    rec.onend = () => {
+      $("micBtn").classList.remove("listening");
+      rec = null;
+    };
+    rec.start();
+  });
+}
+
+function renderSlots() {
   const home = store.saved("home");
   const work = store.saved("work");
   $("homeSub").textContent = home ? home.main : "Definir";
   $("workSub").textContent = work ? work.main : "Definir";
+  document.querySelectorAll("[data-slot-sub]").forEach((el) => {
+    const p = store.saved(el.dataset.slotSub);
+    el.textContent = p ? p.main : "Definir";
+  });
+}
 
+function renderHome() {
+  $("quick").hidden = state.searchTarget !== "place";
+  renderSlots();
+  const home = store.saved("home");
+  const work = store.saved("work");
   const items = [];
   if (state.searchTarget === "origin" && state.me) items.push({ mine: true, main: "Sua localização", sub: "GPS", icon: "locate" });
   if (state.searchTarget !== "place") {
@@ -342,6 +472,31 @@ function renderHome() {
   renderList(items, favs.length ? "Salvos e recentes" : "Recentes", "Busque um endereço, lugar ou cidade em qualquer lugar do mundo");
 }
 
+function listItem(it, onClick, onRemove) {
+  const li = document.createElement("li");
+  li.innerHTML = `<span class="ri${it.mine ? " mine" : ""}">${icon(it.icon || "pin")}</span><span class="rt"><b></b><small></small></span><span class="rd"></span>`;
+  li.querySelector("b").textContent = it.main;
+  li.querySelector("small").textContent = [it.kind && it.kind !== "Local" && it.kind !== it.main ? it.kind : null, it.sub].filter(Boolean).join(" · ");
+  if (!it.mine && it.coord && state.me) li.querySelector(".rd").textContent = fmtDistance(distance(state.me, it.coord));
+  if (onRemove) {
+    const x = document.createElement("button");
+    x.className = "row-act";
+    x.innerHTML = icon("trash");
+    x.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onRemove();
+    });
+    li.appendChild(x);
+  }
+  li.addEventListener("mousedown", (e) => e.preventDefault());
+  li.addEventListener("click", onClick);
+  return li;
+}
+
+function loaderLi() {
+  return `<li class="empty"><div class="goo-loader"><i></i><i></i><i></i></div></li>`;
+}
+
 function renderList(items, title, emptyMsg, loading = false) {
   $("listTitle").textContent = title || "";
   const ul = $("results");
@@ -349,7 +504,7 @@ function renderList(items, title, emptyMsg, loading = false) {
   listItems = items;
   selIndex = -1;
   if (loading) {
-    ul.innerHTML = `<li class="empty"><div class="spinner"></div></li>`;
+    ul.innerHTML = loaderLi();
     return;
   }
   if (!items.length) {
@@ -359,16 +514,8 @@ function renderList(items, title, emptyMsg, loading = false) {
     ul.appendChild(li);
     return;
   }
-  items.forEach((it) => {
-    const li = document.createElement("li");
-    li.innerHTML = `<span class="ri${it.mine ? " mine" : ""}">${icon(it.icon || "pin")}</span><span class="rt"><b></b><small></small></span><span class="rd"></span>`;
-    li.querySelector("b").textContent = it.main;
-    li.querySelector("small").textContent = [it.kind && it.kind !== "Local" && it.kind !== it.main ? it.kind : null, it.sub].filter(Boolean).join(" · ");
-    if (!it.mine && it.coord && state.me) li.querySelector(".rd").textContent = fmtDistance(distance(state.me, it.coord));
-    li.addEventListener("mousedown", (e) => e.preventDefault());
-    li.addEventListener("click", () => choose(it));
-    ul.appendChild(li);
-  });
+  items.forEach((it) => ul.appendChild(listItem(it, () => choose(it))));
+  stagger(ul);
 }
 
 async function runSearch(v) {
@@ -380,7 +527,7 @@ async function runSearch(v) {
     const list = await searchPlaces(v, themeCenter(), searchCtl.signal);
     renderList(list.map((it) => ({ ...it, icon: "pin" })), "Resultados", "Nada encontrado. Tente outro nome ou endereço.");
   } catch (e) {
-    if (e.name !== "AbortError") renderList([], "Resultados", "Busca indisponível no momento. Tente de novo.");
+    if (e.name !== "AbortError") renderList([], "Resultados", navigator.onLine ? "Busca indisponível no momento. Tente de novo." : "Sem internet. A busca volta quando a conexão voltar.");
   }
 }
 
@@ -394,9 +541,13 @@ function choose(it) {
   } else if (t === "dest") {
     state.dest = it;
     openDirections();
-  } else {
-    openPlace(it);
-  }
+  } else if (t === "stopnew") {
+    state.stops.push(it);
+    openDirections();
+  } else if (t.startsWith("stop:")) {
+    state.stops[Number(t.slice(5))] = it;
+    openDirections();
+  } else openPlace(it);
 }
 
 $("clearRecents").addEventListener("click", () => {
@@ -410,10 +561,9 @@ document.querySelectorAll(".quick-item").forEach((b) =>
     if (p) {
       state.dest = p;
       state.origin = null;
+      state.stops = [];
       openDirections();
-    } else {
-      toast(`Abra um lugar e toque em “${b.dataset.slot === "home" ? "Casa" : "Trabalho"}” para salvar.`);
-    }
+    } else toast(`Abra um lugar e toque em “${b.dataset.slot === "home" ? "Casa" : "Trabalho"}” para salvar.`);
   })
 );
 
@@ -436,8 +586,7 @@ async function runCategory(cat, chip) {
   $("quick").hidden = true;
   $("clearRecents").hidden = true;
   renderList([], `${cat.label} por perto`, "", true);
-  const center = map.getZoom() >= 12 ? themeCenter() : state.me || themeCenter();
-  const c = map.getZoom() >= 12 ? [map.getCenter().lng, map.getCenter().lat] : center;
+  const c = map.getZoom() >= 12 ? [map.getCenter().lng, map.getCenter().lat] : themeCenter();
   catCtl?.abort();
   catCtl = new AbortController();
   try {
@@ -456,6 +605,7 @@ async function runCategory(cat, chip) {
 }
 
 let etaCtl = null;
+let wxCtl = null;
 function openPlace(it) {
   stopSpin();
   state.place = it;
@@ -471,7 +621,8 @@ function openPlace(it) {
   renderPlaceMeta(it, null);
   renderPlaceExtra(it);
   updatePlaceButtons();
-  const offset = WIDE() ? [210, 40] : [0, -Math.round(innerHeight * 0.22)];
+  $("plWeather").hidden = true;
+  const offset = WIDE() ? [240, 40] : [0, -Math.round(innerHeight * 0.22)];
   map.flyTo({ center: it.coord, zoom: Math.max(Math.min(map.getZoom(), 17), 15.5), pitch: state.pitched ? 50 : 0, offset, duration: 1600, essential: true });
 
   if (!it.sub) {
@@ -485,10 +636,19 @@ function openPlace(it) {
   etaCtl?.abort();
   if (state.me) {
     etaCtl = new AbortController();
-    getRoutes("car", state.me, it.coord, etaCtl.signal)
+    getRoutes("car", [state.me, it.coord], settings.avoid, etaCtl.signal)
       .then((rs) => state.place === it && renderPlaceMeta(it, rs[0]))
       .catch(() => {});
   }
+
+  wxCtl?.abort();
+  wxCtl = new AbortController();
+  weather(it.coord, wxCtl.signal).then((w) => {
+    if (state.place !== it) return;
+    const box = $("plWeather");
+    box.innerHTML = `<span class="w-ic">${icon(w.icon)}</span><span><b>${w.temp}°</b><small>${w.label} · sensação ${w.feels}° · vento ${w.wind} km/h</small></span>`;
+    box.hidden = false;
+  }).catch(() => {});
 }
 
 function renderPlaceMeta(it, carRoute) {
@@ -504,11 +664,11 @@ function renderPlaceExtra(it) {
   box.innerHTML = "";
   const add = (ic, text, href) => {
     const a = document.createElement(href ? "a" : "div");
-    if (href) { a.href = href; a.target = "_blank"; a.rel = "noopener"; }
-    a.className = "muted";
-    a.style.display = "flex";
-    a.style.alignItems = "center";
-    a.style.gap = "10px";
+    if (href) {
+      a.href = href;
+      a.target = "_blank";
+      a.rel = "noopener";
+    }
     a.innerHTML = icon(ic);
     a.append(document.createTextNode(text));
     box.appendChild(a);
@@ -518,15 +678,16 @@ function renderPlaceExtra(it) {
   if (it.web) add("globe", it.web.replace(/^https?:\/\//, "").replace(/\/$/, ""), it.web.startsWith("http") ? it.web : `https://${it.web}`);
 }
 
+const sameCoord = (a, b) => a && b && a.coord[0].toFixed(5) === b.coord[0].toFixed(5) && a.coord[1].toFixed(5) === b.coord[1].toFixed(5);
+
 function updatePlaceButtons() {
   const p = state.place;
   if (!p) return;
   const fav = store.isFavorite(p);
   $("plSave").classList.toggle("saved", fav);
   $("plSave").innerHTML = `${icon(fav ? "starFill" : "star")}<span>${fav ? "Salvo" : "Salvar"}</span>`;
-  const same = (s) => s && s.coord[0].toFixed(5) === p.coord[0].toFixed(5) && s.coord[1].toFixed(5) === p.coord[1].toFixed(5);
-  $("plHome").classList.toggle("on", !!same(store.saved("home")));
-  $("plWork").classList.toggle("on", !!same(store.saved("work")));
+  $("plHome").classList.toggle("on", !!sameCoord(store.saved("home"), p));
+  $("plWork").classList.toggle("on", !!sameCoord(store.saved("work"), p));
 }
 
 function closePlace() {
@@ -541,6 +702,7 @@ $("plClose").addEventListener("click", closePlace);
 $("plRoute").addEventListener("click", () => {
   state.dest = state.place;
   state.origin = null;
+  state.stops = [];
   openDirections();
 });
 $("plSave").addEventListener("click", () => {
@@ -560,12 +722,10 @@ $("plWork").addEventListener("click", () => {
   updatePlaceButtons();
 });
 
-async function sharePlace(p) {
-  if (!p) return;
-  const url = `${location.origin}${location.pathname}?to=${p.coord[1].toFixed(6)},${p.coord[0].toFixed(6)}&n=${encodeURIComponent(p.main)}`;
+async function shareLink(title, text, url) {
   if (navigator.share) {
     try {
-      await navigator.share({ title: p.main, text: `${p.main} · LINEA`, url });
+      await navigator.share({ title, text, url });
       return;
     } catch (e) {
       if (e.name === "AbortError") return;
@@ -579,8 +739,13 @@ async function sharePlace(p) {
   }
 }
 
-function openFromUrl() {
-  const p = new URLSearchParams(location.search);
+function sharePlace(p) {
+  if (!p) return;
+  const url = `${location.origin}${location.pathname}?to=${p.coord[1].toFixed(6)},${p.coord[0].toFixed(6)}&n=${encodeURIComponent(p.main)}`;
+  shareLink(p.main, `${p.main} · LINEA`, url);
+}
+
+function openFromUrl(p) {
   const to = p.get("to");
   if (!to) return;
   const [lat, lon] = to.split(",").map(Number);
@@ -588,28 +753,79 @@ function openFromUrl() {
   openPlace({ coord: [lon, lat], main: p.get("n") || "Local compartilhado", sub: "", kind: "Compartilhado" });
 }
 
+function renderDirFields() {
+  const box = $("dirFields");
+  box.innerHTML = "";
+  const field = (dot, label, cls, onClick, onRemove) => {
+    const b = document.createElement("button");
+    b.className = `dir-field ${cls || ""}`;
+    b.innerHTML = `<i class="${dot}"></i><span></span>`;
+    b.querySelector("span").textContent = label;
+    b.addEventListener("click", onClick);
+    if (onRemove) {
+      const x = document.createElement("span");
+      x.className = "x";
+      x.innerHTML = icon("close");
+      x.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onRemove();
+      });
+      b.appendChild(x);
+    }
+    box.appendChild(b);
+  };
+  field("dot-o", state.origin ? state.origin.main : "Sua localização", state.origin ? "" : "mine", () => openSearch("origin"));
+  state.stops.forEach((s, i) =>
+    field("dot-s", s.main, "", () => openSearch(`stop:${i}`), () => {
+      state.stops.splice(i, 1);
+      openDirections();
+    })
+  );
+  field("dot-d", state.dest.main, "", () => openSearch("dest"));
+  $("addStop").disabled = state.stops.length >= 3;
+  document.querySelectorAll(".avoid").forEach((b) => {
+    const k = b.dataset.avoid;
+    b.classList.toggle("on", !!settings.avoid[k]);
+    b.hidden = state.mode !== "car" && k !== "ferry";
+  });
+}
+
 function openDirections() {
   setView("directions");
-  const o = $("dirOrigin");
-  o.classList.toggle("mine", !state.origin);
-  o.querySelector("span").textContent = state.origin ? state.origin.main : "Sua localização";
-  $("dirDest").querySelector("span").textContent = state.dest.main;
+  renderDirFields();
   setDestMarker(state.dest.coord);
   if (state.origin) originMarker.setLngLat(state.origin.coord).addTo(map);
   else originMarker.remove();
+  src("stops")?.setData({
+    type: "FeatureCollection",
+    features: state.stops.map((s, i) => ({ type: "Feature", properties: { n: String(i + 1) }, geometry: { type: "Point", coordinates: s.coord } })),
+  });
   $("steps").hidden = true;
   planRoutes(true);
 }
 
-$("dirOrigin").addEventListener("click", () => openSearch("origin"));
-$("dirDest").addEventListener("click", () => openSearch("dest"));
+$("addStop").addEventListener("click", () => {
+  if (state.stops.length >= 3) return toast("Até 3 paradas por rota");
+  openSearch("stopnew");
+});
+document.querySelectorAll(".avoid").forEach((b) =>
+  b.addEventListener("click", () => {
+    const k = b.dataset.avoid;
+    settings.avoid[k] = !settings.avoid[k];
+    saveSettings();
+    b.classList.toggle("on", settings.avoid[k]);
+    planRoutes(false);
+  })
+);
+
 $("dirBack").addEventListener("click", () => {
   routeCtl?.abort();
   clearRouteLayers();
   originMarker.remove();
-  const d = state.dest;
+  src("stops")?.setData(empty());
   state.routes = {};
-  if (d) openPlace(d);
+  state.stops = [];
+  if (state.dest) openPlace(state.dest);
   else setView("browse");
 });
 $("dirSwap").addEventListener("click", () => {
@@ -618,6 +834,7 @@ $("dirSwap").addEventListener("click", () => {
   const to = state.dest;
   state.dest = from;
   state.origin = to.isMe ? null : to;
+  state.stops.reverse();
   openDirections();
 });
 
@@ -630,8 +847,9 @@ async function planRoutes(fit) {
     openSearch("origin");
     return;
   }
+  const points = [from, ...state.stops.map((s) => s.coord), state.dest.coord];
   document.querySelectorAll(".mode-eta").forEach((el) => (el.textContent = "···"));
-  $("routeList").innerHTML = `<li class="empty"><div class="spinner"></div></li>`;
+  $("routeList").innerHTML = loaderLi();
   $("goBtn").disabled = true;
   clearRouteLayers();
 
@@ -647,7 +865,7 @@ async function planRoutes(fit) {
     modes.map(async (m) => {
       const eta = document.querySelector(`.mode[data-mode="${m}"] .mode-eta`);
       try {
-        const list = await getRoutes(m, from, state.dest.coord, signal);
+        const list = await getRoutes(m, points, settings.avoid, signal);
         state.routes[m] = list;
         eta.textContent = fmtDuration(list[0].duration);
         if (m === state.mode) {
@@ -663,16 +881,27 @@ async function planRoutes(fit) {
   if (!shown) {
     const any = modes.find((m) => state.routes[m]);
     if (any) selectMode(any, fit);
-    else {
-      $("routeList").innerHTML = `<li class="empty">Não foi possível traçar uma rota até esse local.</li>`;
-    }
+    else if (state.resumeRoute) {
+      state.routes[state.mode] = [state.resumeRoute];
+      showRoutes(fit);
+      toast("Sem internet: usando a rota salva no aparelho");
+    } else $("routeList").innerHTML = `<li class="empty">${navigator.onLine ? "Não foi possível traçar uma rota até esse local." : "Sem internet para calcular rotas agora."}</li>`;
   }
+  state.resumeRoute = null;
+  if (state.autoStart) maybeAutoStart();
+}
+
+function maybeAutoStart() {
+  if (!state.autoStart || !currentRoute() || !state.me) return;
+  state.autoStart = false;
+  startNav(false);
 }
 
 function selectMode(m, fit = true) {
   state.mode = m;
   state.routeIdx = 0;
   document.querySelectorAll(".mode").forEach((b) => b.classList.toggle("active", b.dataset.mode === m));
+  renderDirFields();
   showRoutes(fit);
 }
 
@@ -708,17 +937,22 @@ function showRoutes(fit) {
   const ul = $("routeList");
   ul.innerHTML = "";
   const fastest = Math.min(...list.map((x) => x.duration));
+  const avoiding = Object.values(settings.avoid).some(Boolean) && (state.mode === "car" || settings.avoid.ferry);
   list.forEach((x, i) => {
     const li = document.createElement("li");
     li.className = i === state.routeIdx ? "active" : "";
     const via = viaName(x);
     const diff = x.duration - fastest;
+    const extra = [];
+    if (state.stops.length) extra.push(`<span class="tag">${state.stops.length} parada${state.stops.length > 1 ? "s" : ""}</span>`);
+    if (avoiding && x.engine === "osrm") extra.push('<span class="tag">evitar indisponível agora</span>');
     li.innerHTML = `<span class="rl-time">${fmtDuration(x.duration)}</span><span class="rl-arrive">chega ${fmtClock(x.duration)}</span>
-      <span class="rl-sub">${fmtDistance(x.distance)}${via ? ` · via <span class="via"></span>` : ""}${diff < 30 ? ' <span class="tag iri">mais rápida</span>' : ` <span class="tag">+${fmtDuration(diff)}</span>`}</span>`;
+      <span class="rl-sub">${fmtDistance(x.distance)}${via ? ' · via <span class="via"></span>' : ""}${diff < 30 ? ' <span class="tag iri">mais rápida</span>' : ` <span class="tag">+${fmtDuration(diff)}</span>`}${extra.join("")}</span>`;
     if (via) li.querySelector(".via").textContent = via;
     li.addEventListener("click", () => selectRoute(i));
     ul.appendChild(li);
   });
+  stagger(ul);
 
   const ol = $("steps");
   ol.innerHTML = "";
@@ -729,6 +963,7 @@ function showRoutes(fit) {
     li.children[1].textContent = ins.text;
     ol.appendChild(li);
   });
+  stagger(ol);
 
   if (fit) fitTo(r.geometry.coordinates, { maxZoom: 17 });
 }
@@ -762,6 +997,47 @@ function computeStepCum(r) {
   }
 }
 
+async function loadSpeedLimits(r) {
+  state.limits = null;
+  $("limitSign").hidden = true;
+  if (r.mode !== "car") return;
+  try {
+    const coords = simplify(r.geometry.coordinates, 4, 3500);
+    const data = await speedLimits(encodePolyline(coords));
+    const shape = decodePolyline(data.shape);
+    const seg = new Array(Math.max(0, shape.length - 1)).fill(0);
+    for (const e of data.edges) {
+      if (!e.speed_limit || e.speed_limit <= 0 || e.speed_limit > 200) continue;
+      for (let k = e.begin_shape_index; k < e.end_shape_index && k < seg.length; k++) seg[k] = e.speed_limit;
+    }
+    if (state.navigating) state.limits = { line: indexLine(shape), seg };
+  } catch {}
+}
+
+function limitAt(coord) {
+  const L = state.limits;
+  if (!L) return 0;
+  const { along } = project(L.line, coord);
+  const cum = L.line.cum;
+  let lo = 0, hi = cum.length - 1;
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1;
+    if (cum[mid] <= along) lo = mid;
+    else hi = mid;
+  }
+  return L.seg[lo] || 0;
+}
+
+function updateSpeed(ms) {
+  const kmh = Math.round(ms * 3.6);
+  $("speedVal").textContent = kmh;
+  const coord = state.navInfo?.coord;
+  const lim = coord ? limitAt(coord) : 0;
+  $("limitSign").hidden = !lim;
+  if (lim) $("limitVal").textContent = lim;
+  $("speedBubble").classList.toggle("over", !!lim && kmh > lim + 3);
+}
+
 async function startNav(simulate) {
   if (!currentRoute()) return;
   if (!simulate && !state.me) return toast("Sem sinal de GPS. Use “Simular” para ver o trajeto.");
@@ -777,15 +1053,39 @@ async function startNav(simulate) {
   state.following = true;
   state.spoken = {};
   state.offRoute = 0;
+  state.stops.forEach((s) => (s.reached = false));
   computeStepCum(r);
   setView("nav");
   setOverviewIcon();
   $("navMute").innerHTML = icon(settings.voice ? "volume" : "mute");
+  $("navLive").classList.toggle("on", !!state.live);
+  $("lanes").hidden = true;
   map.setPadding({ top: Math.round(innerHeight * 0.42), bottom: 0, left: 0, right: 0 });
   requestWakeLock();
+  const start = simulate ? r.geometry.coordinates[0] : state.me;
+  state.rec = { points: [start], dist: 0, start: Date.now(), dest: state.dest.main, mode: state.mode, sim: simulate };
+  state.navInfo = { coord: start, heading: 0, speed: 0, remaining: r.distance, eta: r.duration };
+  if (!simulate) {
+    store.set("activeTrip", {
+      dest: state.dest, stops: state.stops, mode: state.mode, ts: Date.now(),
+      route: { mode: r.mode, engine: r.engine, geometry: r.geometry, distance: r.distance, duration: r.duration, steps: r.steps },
+    });
+  }
+  loadSpeedLimits(r);
   voice.say(instruction(r.steps[0]).text + (r.steps[1] ? `. Depois, ${instruction(r.steps[1]).text.toLowerCase()}` : ""));
   if (simulate) runSimulation();
   else navTick(state.me, state.heading);
+}
+
+function saveTrip() {
+  const rec = state.rec;
+  state.rec = null;
+  if (!rec || rec.dist < 50) return;
+  store.addTrip({
+    id: uid(8), date: rec.start, dest: rec.dest, mode: rec.mode, sim: rec.sim,
+    dist: Math.round(rec.dist), dur: Math.round((Date.now() - rec.start) / 1000),
+    points: simplify(rec.points, 10, 150).map((c) => [+c[0].toFixed(5), +c[1].toFixed(5)]),
+  });
 }
 
 function stopNav(arrived = false) {
@@ -794,6 +1094,11 @@ function stopNav(arrived = false) {
   cancelAnimationFrame(simFrame);
   voice.stop();
   releaseWakeLock();
+  saveTrip();
+  stopLive(arrived);
+  store.set("activeTrip", null);
+  state.limits = null;
+  $("speedBubble").classList.remove("over");
   map.setPadding({ top: 0, bottom: 0, left: 0, right: 0 });
   if (state.me) {
     meMarker.setLngLat(state.me);
@@ -801,12 +1106,26 @@ function stopNav(arrived = false) {
   } else meMarker.remove();
   if (arrived) {
     clearRouteLayers();
+    src("stops")?.setData(empty());
     state.routes = {};
+    state.stops = [];
     openPlace(state.dest);
   } else {
     setView("directions");
     showRoutes(true);
   }
+}
+
+function renderLanes(step, prev, toMan) {
+  const box = $("lanes");
+  const lanes = step?.intersections?.[0]?.lanes || (prev?.intersections || []).slice().reverse().find((i) => i.lanes)?.lanes;
+  if (!lanes || lanes.length < 2 || toMan > 600) {
+    box.hidden = true;
+    return;
+  }
+  const html = lanes.map((l) => `<span class="${l.valid ? "ok" : ""}">${laneArrow(l)}</span>`).join("");
+  if (box.innerHTML !== html) box.innerHTML = html;
+  box.hidden = false;
 }
 
 function navTick(coord, heading) {
@@ -817,13 +1136,32 @@ function navTick(coord, heading) {
   const { along, offset } = project(line, coord);
   const remaining = Math.max(0, line.total - along);
 
+  if (state.rec) {
+    const last = state.rec.points[state.rec.points.length - 1];
+    const d = distance(last, coord);
+    if (d > 12) {
+      state.rec.points.push(coord);
+      state.rec.dist += d;
+    }
+  }
+
+  state.stops.forEach((s) => {
+    if (!s.reached && distance(coord, s.coord) < 40) {
+      s.reached = true;
+      voice.say(`Você chegou à parada ${s.main}`);
+      toast(`Parada: ${s.main}`);
+    }
+  });
+
   if (distance(coord, state.dest.coord) < 25 || remaining < 15) {
     state.navigating = false;
     $("navArrow").textContent = "◎";
     $("navDist").textContent = "Chegou";
     $("navInstr").textContent = state.dest.main;
     $("navNext").hidden = true;
+    $("lanes").hidden = true;
     voice.say("Você chegou ao destino");
+    state.navInfo = { ...state.navInfo, coord, remaining: 0, eta: 0 };
     setTimeout(() => stopNav(true), 2600);
     return;
   }
@@ -841,6 +1179,7 @@ function navTick(coord, heading) {
   $("navArrow").textContent = ins.arrow;
   $("navDist").textContent = fmtDistance(toMan);
   $("navInstr").textContent = ins.text;
+  renderLanes(step, r.steps[idx - 1], toMan);
 
   const next = r.steps[idx + 1];
   if (next && toMan < 400) {
@@ -864,6 +1203,7 @@ function navTick(coord, heading) {
   $("navRem").textContent = `${fmtDuration(remTime)} · ${fmtDistance(remaining)}`;
 
   const ahead = pointAt(line, along + 25).bearing;
+  state.navInfo = { coord, heading: heading ?? ahead, speed: state.simulating ? state.navInfo?.speed || 0 : state.speed, remaining, eta: remTime };
   meMarker.setRotation(heading ?? ahead);
   if (!state.following) return;
   const cam = { center: coord, bearing: ahead, pitch: state.pitched ? 68 : 0, zoom: state.mode === "car" ? 17.2 : 18 };
@@ -876,14 +1216,16 @@ async function reroute() {
   toast("Recalculando rota…");
   voice.say("Recalculando rota");
   try {
-    const list = await getRoutes(state.mode, state.me, state.dest.coord);
+    const points = [state.me, ...state.stops.filter((s) => !s.reached).map((s) => s.coord), state.dest.coord];
+    const list = await getRoutes(state.mode, points, settings.avoid);
     state.routes[state.mode] = list;
     state.routeIdx = 0;
     showRoutes(false);
     computeStepCum(list[0]);
     state.spoken = {};
+    loadSpeedLimits(list[0]);
   } catch {
-    toast("Sem conexão para recalcular");
+    toast("Sem conexão para recalcular. Siga a linha da rota.");
   }
   state.offRoute = 0;
   state.rerouting = false;
@@ -895,7 +1237,7 @@ function runSimulation() {
   const factor = Math.max(3, line.total / 100 / speed);
   let along = 0;
   let last = performance.now();
-  $("speedVal").textContent = Math.round(speed * 3.6);
+  state.navInfo.speed = speed;
   const frame = (now) => {
     if (!state.simulating || !state.navigating) return;
     along += speed * factor * Math.min(0.5, (now - last) / 1000);
@@ -904,6 +1246,7 @@ function runSimulation() {
     meMarker.setLngLat(p.coord);
     if (!meMarker._map) meMarker.addTo(map);
     navTick(p.coord, p.bearing);
+    updateSpeed(speed);
     simFrame = requestAnimationFrame(frame);
   };
   simFrame = requestAnimationFrame(frame);
@@ -933,10 +1276,8 @@ $("navOverview").addEventListener("click", () => {
     map.setPadding({ top: 0, bottom: 0, left: 0, right: 0 });
     const meNow = meMarker.getLngLat();
     const rest = state.line ? sliceFrom(state.line, project(state.line, [meNow.lng, meNow.lat]).along) : [];
-    fitTo(rest, { padding: { top: 180, bottom: 120, left: 50, right: 50 }, pitch: 30 });
-  } else {
-    map.setPadding({ top: Math.round(innerHeight * 0.42), bottom: 0, left: 0, right: 0 });
-  }
+    fitTo(rest, { padding: { top: 200, bottom: 130, left: 50, right: 50 }, pitch: 30 });
+  } else map.setPadding({ top: Math.round(innerHeight * 0.42), bottom: 0, left: 0, right: 0 });
 });
 map.on("dragstart", () => {
   if (state.navigating && state.following) {
@@ -958,7 +1299,398 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && state.navigating) requestWakeLock();
 });
 
-const CLICKABLE = ["route-alt-hit", "places-dot", "poi-dot"];
+async function startLive() {
+  const id = uid(10);
+  const key = uid(16);
+  const push = async (extra = {}) => {
+    const n = state.navInfo;
+    if (!n) return;
+    await postLive(id, {
+      key, coord: n.coord, heading: n.heading, speed: n.speed, remaining: n.remaining, eta: n.eta,
+      mode: state.mode, dest: state.dest?.coord, destName: state.dest?.main, ...extra,
+    });
+  };
+  try {
+    await push();
+  } catch {
+    toast("Viagem ao vivo precisa do servidor do LINEA rodando (npm start)", 4500);
+    return;
+  }
+  state.live = { id, key, push, timer: setInterval(() => push().catch(() => {}), 4000) };
+  $("navLive").classList.add("on");
+  shareLink("Minha viagem no LINEA", `Acompanhe minha chegada em ${state.dest?.main || "destino"}`, `${location.origin}${location.pathname}?watch=${id}`);
+}
+
+function stopLive(arrived) {
+  if (!state.live) return;
+  clearInterval(state.live.timer);
+  state.live.push({ ended: true, remaining: arrived ? 0 : state.navInfo?.remaining || 0 }).catch(() => {});
+  state.live = null;
+  $("navLive").classList.remove("on");
+}
+
+$("navLive").addEventListener("click", () => {
+  if (state.live) {
+    stopLive(false);
+    toast("Compartilhamento encerrado");
+  } else startLive();
+});
+
+function startWatch(id) {
+  if (!/^[a-z0-9]{6,16}$/.test(id)) return;
+  stopSpin();
+  setView("watch");
+  let first = true;
+  const tick = async () => {
+    try {
+      const t = await getLive(id);
+      if (!t) {
+        $("watchSub").textContent = "Viagem não encontrada ou já encerrada.";
+        return;
+      }
+      $("watchTitle").textContent = t.destName ? `Indo para ${t.destName}` : "Acompanhando viagem";
+      const age = Math.round((Date.now() - t.ts) / 1000);
+      const arrive = new Date(t.ts + t.eta * 1000).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+      $("watchSub").textContent = t.ended ? (t.remaining < 50 ? "Chegou ao destino ✦" : "Compartilhamento encerrado.") : `Atualizado há ${age}s`;
+      $("watchEta").textContent = t.ended ? "—" : arrive;
+      $("watchRem").textContent = fmtDistance(t.remaining);
+      $("watchSpd").textContent = Math.round(t.speed * 3.6);
+      friendMarker.setLngLat(t.coord).setRotation(t.heading).addTo(map);
+      if (t.dest) setDestMarker(t.dest);
+      if (first) {
+        first = false;
+        map.flyTo({ center: t.coord, zoom: 15, pitch: 50, duration: 2500 });
+      } else map.easeTo({ center: t.coord, duration: 1200 });
+      if (t.ended) clearInterval(state.watch?.timer);
+    } catch {
+      $("watchSub").textContent = "Sem conexão com o servidor do LINEA.";
+    }
+  };
+  state.watch = { id, timer: setInterval(tick, 3000) };
+  tick();
+}
+
+$("watchClose").addEventListener("click", () => {
+  clearInterval(state.watch?.timer);
+  state.watch = null;
+  friendMarker.remove();
+  clearDestMarker();
+  history.replaceState(null, "", location.pathname);
+  setView("browse");
+});
+
+function checkResume() {
+  const t = store.get("activeTrip", null);
+  if (!t || Date.now() - t.ts > 6 * 3600 * 1000) return store.set("activeTrip", null);
+  $("resumeSub").textContent = `Para ${t.dest.main}`;
+  $("resumeBar").hidden = false;
+  $("resumeGo").onclick = () => {
+    $("resumeBar").hidden = true;
+    state.dest = t.dest;
+    state.stops = t.stops || [];
+    state.origin = null;
+    state.mode = t.mode;
+    document.querySelectorAll(".mode").forEach((b) => b.classList.toggle("active", b.dataset.mode === t.mode));
+    state.resumeRoute = t.route;
+    state.autoStart = true;
+    if (!state.me) toast("Aguardando GPS para retomar…");
+    openDirections();
+  };
+  $("resumeNo").onclick = () => {
+    $("resumeBar").hidden = true;
+    store.set("activeTrip", null);
+  };
+}
+
+let reportsTimer = null;
+async function loadReports() {
+  if (!settings.reports || state.reportsDown) return src("reports")?.setData(empty());
+  if (map.getZoom() < 10) return;
+  const b = map.getBounds();
+  try {
+    state.reports = await getReports([b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]);
+    src("reports")?.setData({
+      type: "FeatureCollection",
+      features: state.reports.map((r) => ({ type: "Feature", properties: { id: r.id, type: r.type, label: reportType(r.type).label, ts: r.ts }, geometry: { type: "Point", coordinates: r.coord } })),
+    });
+    if (state.panel === "reports") renderReportList();
+  } catch {
+    state.reportsDown = true;
+  }
+}
+map.on("moveend", () => {
+  clearTimeout(reportsTimer);
+  reportsTimer = setTimeout(loadReports, 700);
+});
+
+const ago = (ts) => {
+  const m = Math.round((Date.now() - ts) / 60000);
+  return m < 1 ? "agora" : m < 60 ? `há ${m} min` : `há ${Math.floor(m / 60)} h`;
+};
+
+function reportButtons(box, onPick) {
+  box.innerHTML = "";
+  REPORT_TYPES.forEach((t) => {
+    const b = document.createElement("button");
+    b.className = "report-btn";
+    b.innerHTML = `<span class="r-ic" style="background:${t.color}">${icon(t.icon)}</span>${t.label}`;
+    b.addEventListener("click", () => onPick(t));
+    box.appendChild(b);
+  });
+}
+
+async function sendReport(t) {
+  if (state.reportsDown) {
+    state.reportsDown = false;
+  }
+  const coord = state.navInfo && state.navigating ? state.navInfo.coord : state.me || [map.getCenter().lng, map.getCenter().lat];
+  if (!state.me && !state.navigating) toast("Sem GPS: aviso marcado no centro do mapa");
+  try {
+    await postReport(t.id, coord);
+    toast(`${t.label} avisado ✦ obrigado`);
+    voice.say(`${t.label} registrado`);
+    state.reportsDown = false;
+    loadReports();
+  } catch {
+    toast("Avisos precisam do servidor do LINEA rodando (npm start)", 4500);
+  }
+}
+
+function renderReportList() {
+  const ul = $("reportList");
+  ul.innerHTML = "";
+  const c = themeCenter();
+  const list = state.reports.slice().sort((a, b) => distance(c, a.coord) - distance(c, b.coord)).slice(0, 20);
+  if (!list.length) {
+    ul.innerHTML = `<li class="empty">${state.reportsDown ? "Servidor de avisos indisponível." : "Nenhum aviso nesta área."}</li>`;
+    return;
+  }
+  list.forEach((r) => {
+    const t = reportType(r.type);
+    const li = listItem({ main: t.label, sub: ago(r.ts), coord: r.coord, icon: t.icon }, () => {
+      map.flyTo({ center: r.coord, zoom: 16.5, duration: 1400 });
+    });
+    li.querySelector(".ri").style.background = t.color;
+    li.querySelector(".ri").style.color = "#fff";
+    ul.appendChild(li);
+  });
+  stagger(ul);
+}
+
+reportButtons($("reportGrid"), sendReport);
+reportButtons($("navReportBox"), (t) => {
+  $("navReportBox").hidden = true;
+  sendReport(t);
+});
+$("navReport").addEventListener("click", () => ($("navReportBox").hidden = !$("navReportBox").hidden));
+
+const PANELS = {
+  saved: { title: "Salvos", eyebrow: "Seus lugares", render: renderSaved },
+  trips: { title: "Viagens", eyebrow: "Histórico", render: renderTrips },
+  reports: { title: "Avisos", eyebrow: "Comunidade", render: renderReportList },
+  offline: { title: "Offline", eyebrow: "Sem sinal", render: renderOffline },
+  style: { title: "Estilo", eyebrow: "Visual", render: renderStyle },
+  settings: { title: "Ajustes", eyebrow: "LINEA", render: () => {} },
+};
+
+function openSide(panel) {
+  if (panel === "search") {
+    setView(state.place ? "place" : "browse");
+    q.focus();
+    return;
+  }
+  if (state.view === "side" && state.panel === panel) return closeSide();
+  const p = PANELS[panel];
+  setView("side");
+  state.panel = panel;
+  $("sidePanel").dataset.panel = panel;
+  $("sideTitle").textContent = p.title;
+  $("sideEyebrow").textContent = p.eyebrow;
+  p.render();
+  setRailActive(panel);
+  $("sidePanel").style.animation = "none";
+  void $("sidePanel").offsetWidth;
+  $("sidePanel").style.animation = "";
+}
+
+function closeSide() {
+  setView(state.returnView === "place" && state.place ? "place" : state.returnView === "directions" && state.dest ? "directions" : "browse");
+}
+
+document.querySelectorAll(".rail-item").forEach((b) => b.addEventListener("click", () => openSide(b.dataset.panel)));
+$("railLogo").addEventListener("click", () => {
+  closeSide();
+  map.flyTo({ zoom: 1.8, pitch: 0, bearing: 0, duration: 2600 });
+});
+$("sideClose").addEventListener("click", closeSide);
+
+function renderSaved() {
+  renderSlots();
+  const ul = $("savedList");
+  ul.innerHTML = "";
+  const favs = store.favorites();
+  if (!favs.length) {
+    ul.innerHTML = '<li class="empty">Toque em “Salvar” na ficha de um lugar para guardá-lo aqui.</li>';
+    return;
+  }
+  favs.forEach((f) =>
+    ul.appendChild(listItem({ ...f, icon: "star" }, () => openPlace(f), () => {
+      store.toggleFavorite(f);
+      renderSaved();
+    }))
+  );
+  stagger(ul);
+}
+
+function tripSVG(points, colors) {
+  if (!points || points.length < 2) return '<svg class="trip-map"></svg>';
+  const xs = points.map((p) => p[0]), ys = points.map((p) => p[1]);
+  const [minX, maxX, minY, maxY] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const span = Math.max(maxX - minX, (maxY - minY) * 1.1, 1e-6);
+  const sx = (x) => 10 + ((x - minX) / span) * 44 + (44 - ((maxX - minX) / span) * 44) / 2;
+  const sy = (y) => 54 - ((y - minY) / span) * 44 - (44 - ((maxY - minY) / span) * 44) / 2;
+  const d = points.map((p, i) => `${i ? "L" : "M"}${sx(p[0]).toFixed(1)} ${sy(p[1]).toFixed(1)}`).join(" ");
+  const id = `t${uid(5)}`;
+  const s = points[0], e = points[points.length - 1];
+  return `<svg class="trip-map" viewBox="0 0 64 64"><defs><linearGradient id="${id}"><stop offset="0" stop-color="${colors[0]}"/><stop offset=".5" stop-color="${colors[1]}"/><stop offset="1" stop-color="${colors[2]}"/></linearGradient></defs>
+    <path d="${d}" fill="none" stroke="url(#${id})" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="${sx(s[0])}" cy="${sy(s[1])}" r="3" fill="${colors[0]}"/><circle cx="${sx(e[0])}" cy="${sy(e[1])}" r="3.5" fill="${colors[2]}"/></svg>`;
+}
+
+const MODE_LABEL = { car: "carro", bike: "bike", foot: "a pé" };
+
+function renderTrips() {
+  const trips = store.trips();
+  const totalKm = trips.reduce((a, t) => a + t.dist, 0);
+  const totalS = trips.reduce((a, t) => a + t.dur, 0);
+  $("tripStats").innerHTML = `
+    <div class="stat"><b>${trips.length}</b><span class="eyebrow">viagens</span></div>
+    <div class="stat"><b>${fmtDistance(totalKm)}</b><span class="eyebrow">percorrido</span></div>
+    <div class="stat"><b>${trips.length ? fmtDuration(totalS) : "0 min"}</b><span class="eyebrow">em rota</span></div>`;
+  const ul = $("tripList");
+  ul.innerHTML = "";
+  if (!trips.length) {
+    ul.innerHTML = '<li class="empty">Suas viagens aparecem aqui depois que você navegar com o LINEA.</li>';
+    return;
+  }
+  const colors = routeColors(state.theme, settings.palette);
+  trips.forEach((t) => {
+    const li = document.createElement("li");
+    const date = new Date(t.date).toLocaleDateString("pt-BR", { day: "2-digit", month: "short" });
+    li.innerHTML = `${tripSVG(t.points, colors)}<span><b></b><small>${date} · ${fmtDistance(t.dist)} · ${fmtDuration(t.dur)} · ${MODE_LABEL[t.mode] || t.mode}${t.sim ? " · simulação" : ""}</small></span>`;
+    li.querySelector("b").textContent = t.dest;
+    const x = document.createElement("button");
+    x.className = "row-act";
+    x.innerHTML = icon("trash");
+    x.addEventListener("click", (e) => {
+      e.stopPropagation();
+      store.removeTrip(t.id);
+      renderTrips();
+    });
+    li.appendChild(x);
+    li.addEventListener("click", () => {
+      if (state.navigating || t.points.length < 2) return;
+      src("route").setData({ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: t.points } });
+      state.tripShown = true;
+      fitTo(t.points, { maxZoom: 16 });
+    });
+    ul.appendChild(li);
+  });
+  stagger(ul);
+}
+
+let dlCtl = null;
+async function renderOffline() {
+  const s = await offlineStats();
+  if (!dlCtl) {
+    $("offInfo").textContent = s.tiles
+      ? `${s.tiles} pedaços de mapa guardados neste aparelho. ${navigator.onLine ? "" : "Você está sem internet agora."}`
+      : "Baixe a área visível para navegar sem sinal.";
+    setMeter(s.tiles ? 100 : 0, s.tiles ? "✓" : "0%");
+  }
+}
+
+function setMeter(pct, label) {
+  $("dropFill").style.setProperty("--fill", `${pct}%`);
+  $("dropPct").textContent = label ?? `${Math.round(pct)}%`;
+}
+
+$("offDownload").addEventListener("click", async () => {
+  if (dlCtl) {
+    dlCtl.abort();
+    return;
+  }
+  if (map.getZoom() < 9) return toast("Aproxime o mapa da região que você quer guardar");
+  const tpl = map.getSource("omt")?.tiles?.[0];
+  if (!tpl) return toast("Mapa ainda carregando, tente de novo");
+  const b = map.getBounds();
+  dlCtl = new AbortController();
+  $("offDownload").innerHTML = `${icon("close")}<span>Cancelar</span>`;
+  $("offTitle").textContent = "Baixando…";
+  try {
+    const res = await downloadRegion(
+      tpl, "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
+      [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()], map.getZoom(),
+      (done, total, bytes) => {
+        setMeter((done / total) * 100);
+        $("offInfo").textContent = `${done} de ${total} · ${(bytes / 1048576).toFixed(1)} MB`;
+      },
+      dlCtl.signal
+    );
+    toast(`Área salva ✦ ${(res.bytes / 1048576).toFixed(1)} MB (zoom ${res.zMin}–${res.zMax})`, 4000);
+  } catch {
+    toast(dlCtl?.signal.aborted ? "Download cancelado" : "Não foi possível baixar agora");
+  }
+  dlCtl = null;
+  $("offDownload").innerHTML = `${icon("download")}<span>Baixar área visível</span>`;
+  $("offTitle").textContent = "Mapas no aparelho";
+  renderOffline();
+});
+
+$("offClear").addEventListener("click", async () => {
+  if (!confirm("Apagar os mapas baixados deste aparelho?")) return;
+  await clearOffline();
+  toast("Mapas offline apagados");
+  renderOffline();
+});
+
+window.addEventListener("offline", () => toast("Sem internet · usando mapas salvos", 4000));
+window.addEventListener("online", () => toast("Conexão de volta ✦"));
+
+function renderStyle() {
+  updateThemeUI();
+  const sw = $("swatches");
+  sw.innerHTML = "";
+  Object.entries(HOLO).forEach(([k, h]) => {
+    const b = document.createElement("button");
+    b.className = `swatch${settings.palette === k ? " active" : ""}`;
+    b.innerHTML = `<i style="background:linear-gradient(135deg, ${h.ui})"></i>${h.label}`;
+    b.addEventListener("click", () => {
+      settings.palette = k;
+      saveSettings();
+      restyle();
+      renderStyle();
+    });
+    sw.appendChild(b);
+  });
+  const mk = $("markerPick");
+  mk.innerHTML = "";
+  Object.keys(MARKERS).forEach((k) => {
+    const b = document.createElement("button");
+    b.className = `swatch${settings.marker === k ? " active" : ""}`;
+    b.innerHTML = `<i>${markerSVG(k, HOLO[settings.palette].night)}</i>${MARKER_LABEL[k]}`;
+    b.addEventListener("click", () => {
+      settings.marker = k;
+      saveSettings();
+      refreshMarkers();
+      renderStyle();
+    });
+    mk.appendChild(b);
+  });
+}
+
+const CLICKABLE = ["route-alt-hit", "places-dot", "poi-dot", "reports-dot"];
+let popup = null;
 
 map.on("click", (e) => {
   if (state.view === "nav") return;
@@ -970,6 +1702,14 @@ map.on("click", (e) => {
   }
   if (f.layer.id === "route-alt-hit") return selectRoute(f.properties.idx);
   if (f.layer.id === "places-dot") return openPlace(state.placeResults[f.properties.i]);
+  if (f.layer.id === "reports-dot") {
+    popup?.remove();
+    popup = new maplibregl.Popup({ closeButton: false, offset: 14 })
+      .setLngLat(f.geometry.coordinates)
+      .setHTML(`${reportType(f.properties.type).label}<small>${ago(f.properties.ts)}</small>`)
+      .addTo(map);
+    return;
+  }
   if (f.layer.id === "poi-dot") {
     const p = f.properties;
     openPlace({ coord: f.geometry.coordinates.slice(), main: p["name:pt"] || p.name, sub: "", kind: kindLabel(p.subclass || p.class) });
@@ -981,8 +1721,12 @@ map.on("mousemove", (e) => {
   map.getCanvas().style.cursor = map.queryRenderedFeatures(e.point, { layers }).length ? "pointer" : "";
 });
 
-async function dropPin(lngLat) {
-  if (state.view === "nav") return;
+async function dropPin(lngLat, point) {
+  if (["nav", "watch"].includes(state.view)) return;
+  if (point) {
+    const r = map.getCanvas().getBoundingClientRect();
+    splash(r.left + point.x, r.top + point.y);
+  }
   const coord = [lngLat.lng, lngLat.lat];
   const it = { coord, main: "Local marcado", sub: "", kind: "Pin" };
   openPlace(it);
@@ -995,31 +1739,33 @@ async function dropPin(lngLat) {
   }
 }
 
-map.on("contextmenu", (e) => dropPin(e.lngLat));
+map.on("contextmenu", (e) => dropPin(e.lngLat, e.point));
 
 let pressTimer = null;
 let pressStart = null;
-map.getCanvasContainer().addEventListener("touchstart", (e) => {
+const canvasBox = map.getCanvasContainer();
+canvasBox.addEventListener("touchstart", (e) => {
   if (e.touches.length !== 1) return clearTimeout(pressTimer);
   const t = e.touches[0];
   pressStart = [t.clientX, t.clientY];
   pressTimer = setTimeout(() => {
     const rect = map.getCanvas().getBoundingClientRect();
-    dropPin(map.unproject([pressStart[0] - rect.left, pressStart[1] - rect.top]));
+    const pt = { x: pressStart[0] - rect.left, y: pressStart[1] - rect.top };
+    dropPin(map.unproject([pt.x, pt.y]), pt);
     navigator.vibrate?.(15);
   }, 600);
 }, { passive: true });
-map.getCanvasContainer().addEventListener("touchmove", (e) => {
+canvasBox.addEventListener("touchmove", (e) => {
   const t = e.touches[0];
   if (pressStart && Math.hypot(t.clientX - pressStart[0], t.clientY - pressStart[1]) > 10) clearTimeout(pressTimer);
 }, { passive: true });
-["touchend", "touchcancel"].forEach((ev) => map.getCanvasContainer().addEventListener(ev, () => clearTimeout(pressTimer)));
+["touchend", "touchcancel"].forEach((ev) => canvasBox.addEventListener(ev, () => clearTimeout(pressTimer)));
 
 $("themeBtn").addEventListener("click", () => {
-  const order = ["auto", "day", "night"];
-  const next = order[(order.indexOf(settings.theme) + 1) % 3];
+  const order = ["auto", "dawn", "day", "dusk", "night"];
+  const next = order[(order.indexOf(settings.theme) + 1) % order.length];
   setTheme(next);
-  toast(next === "auto" ? `Tema automático · agora ${state.theme === "day" ? "dia" : "noite"}` : next === "day" ? "Tema dia" : "Tema noite");
+  toast(next === "auto" ? `Luz automática · agora ${PHASE_LABEL[state.theme]}` : `Luz: ${PHASE_LABEL[next]}`);
 });
 
 function setSatellite(on) {
@@ -1053,17 +1799,13 @@ $("locateBtn").addEventListener("click", () => {
   map.flyTo({ center: state.me, zoom: 16.5, pitch: state.pitched ? 55 : 0, duration: 1600 });
 });
 
-$("menuBtn").addEventListener("click", () => {
-  updateThemeUI(state.theme);
-  setView("settings");
-});
-$("setClose").addEventListener("click", () => setView(state.returnView === "place" && state.place ? "place" : "browse"));
 document.querySelectorAll("[data-theme-opt]").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.themeOpt)));
 
 $("optVoice").checked = settings.voice;
 $("optBuildings").checked = settings.buildings;
 $("optHolo").checked = settings.holo;
 $("optSat").checked = settings.satellite;
+$("optReports").checked = settings.reports;
 
 $("optVoice").addEventListener("change", (e) => {
   settings.voice = e.target.checked;
@@ -1082,11 +1824,18 @@ $("optHolo").addEventListener("change", (e) => {
   ["route-wall", "beam"].forEach((id) => map.setLayoutProperty(id, "visibility", settings.holo ? "visible" : "none"));
 });
 $("optSat").addEventListener("change", (e) => setSatellite(e.target.checked));
+$("optReports").addEventListener("change", (e) => {
+  settings.reports = e.target.checked;
+  saveSettings();
+  state.reportsDown = false;
+  loadReports();
+});
 $("clearAll").addEventListener("click", () => {
-  if (!confirm("Apagar histórico, favoritos, Casa e Trabalho?")) return;
-  ["recents", "favorites", "home", "work"].forEach((k) => store.set(k, null));
+  if (!confirm("Apagar histórico, viagens, favoritos, Casa e Trabalho?")) return;
+  ["home", "work", "activeTrip"].forEach((k) => store.set(k, null));
   store.clearRecents();
   store.set("favorites", []);
+  store.set("trips", []);
   toast("Dados apagados");
 });
 
@@ -1097,9 +1846,14 @@ document.addEventListener("keydown", (e) => {
     q.focus();
   } else if (e.key === "Escape" && !typing) {
     if (state.view === "place") closePlace();
-    else if (state.view === "settings") setView("browse");
+    else if (state.view === "side") closeSide();
     else if (state.view === "directions") $("dirBack").click();
   }
+});
+
+window.addEventListener("resize", () => {
+  if (state.panel) setRailActive(state.panel);
+  else if (state.view === "search") setRailActive("search");
 });
 
 startGPS();
